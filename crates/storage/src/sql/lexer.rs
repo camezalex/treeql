@@ -1,0 +1,224 @@
+//! Лексер: превращает строку SQL в список токенов.
+//!
+//! Пример: "SELECT * FROM users" →
+//!   [Select, Star, From, Ident("users"), Eof]
+
+use super::SqlError;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    // Ключевые слова
+    Create, Table, Insert, Into, Values, Select, From, Where,
+    Order, By, Asc, Desc, Delete, Drop, Null, Not,
+    And, Or, Update, Set, 
+    // Типы колонок
+    Integer, Text,
+    // Знаки препинания / операторы
+    LParen, RParen, Comma, Semicolon, Star,
+    Eq, Lt, Gt, LtEq, GtEq, NotEq,
+    // Литералы
+    Int(i64),
+    Str(String),
+    // Идентификатор (имя таблицы/колонки)
+    Ident(String),
+    // Конец ввода
+    Eof,
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
+    let bytes = src.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Односимвольная пунктуация
+        match b {
+            b'(' => { tokens.push(Token::LParen); i += 1; continue; }
+            b')' => { tokens.push(Token::RParen); i += 1; continue; }
+            b',' => { tokens.push(Token::Comma); i += 1; continue; }
+            b';' => { tokens.push(Token::Semicolon); i += 1; continue; }
+            b'*' => { tokens.push(Token::Star); i += 1; continue; }
+            b'=' => { tokens.push(Token::Eq); i += 1; continue; }
+            b'<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' { tokens.push(Token::LtEq); i += 2; }
+                else if i + 1 < bytes.len() && bytes[i + 1] == b'>' { tokens.push(Token::NotEq); i += 2; }
+                else { tokens.push(Token::Lt); i += 1; }
+                continue;
+            }
+            b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' { tokens.push(Token::GtEq); i += 2; }
+                else { tokens.push(Token::Gt); i += 1; }
+                continue;
+            }
+            b'!' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' { tokens.push(Token::NotEq); i += 2; }
+                else { return Err(SqlError::Lex("unexpected '!'; use '!=' or '<>'".into())); }
+                continue;
+            }
+            _ => {}
+        }
+
+        // Отрицательные числа: -42
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+            let s = std::str::from_utf8(&bytes[start..j]).unwrap();
+            let n: i64 = s.parse().map_err(|_| SqlError::Lex(format!("invalid integer '{}'", s)))?;
+            tokens.push(Token::Int(-n));
+            i = j;
+            continue;
+        }
+
+        // Строки в одинарных кавычках: 'alice', 'it''s'
+        if b == b'\'' {
+            let mut s = String::new();
+            i += 1;
+            loop {
+                if i >= bytes.len() {
+                    return Err(SqlError::Lex("unterminated string literal".into()));
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        s.push('\''); i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            tokens.push(Token::Str(s));
+            continue;
+        }
+
+        // Целые числа: 0, 42, 100
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+            let s = std::str::from_utf8(&bytes[start..i]).unwrap();
+            let n: i64 = s.parse().map_err(|_| SqlError::Lex(format!("integer out of range: '{}'", s)))?;
+            tokens.push(Token::Int(n));
+            continue;
+        }
+
+        // Идентификаторы и ключевые слова
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            let word = std::str::from_utf8(&bytes[start..i]).unwrap();
+            let tok = match word.to_ascii_uppercase().as_str() {
+                "CREATE"  => Token::Create,
+                "TABLE"   => Token::Table,
+                "INSERT"  => Token::Insert,
+                "INTO"    => Token::Into,
+                "VALUES"  => Token::Values,
+                "SELECT"  => Token::Select,
+                "FROM"    => Token::From,
+                "WHERE"   => Token::Where,
+                "ORDER"   => Token::Order,
+                "BY"      => Token::By,
+                "ASC"     => Token::Asc,
+                "DESC"    => Token::Desc,
+                "DELETE"  => Token::Delete,
+                "DROP"    => Token::Drop,
+                "NULL"    => Token::Null,
+                "NOT"     => Token::Not,
+                "INTEGER" => Token::Integer,
+                "INT"     => Token::Integer,
+                "TEXT"    => Token::Text,
+                "VARCHAR" => Token::Text,
+                "AND"     => Token::And,
+                "OR"      => Token::Or,
+                "UPDATE"  => Token::Update,
+                "SET"     => Token::Set,
+                _ => Token::Ident(word.to_string()),
+            };
+            tokens.push(tok);
+            continue;
+        }
+
+        return Err(SqlError::Lex(format!("unexpected character: '{}'", b as char)));
+    }
+
+    tokens.push(Token::Eof);
+    Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<Token> { tokenize(s).unwrap() }
+
+    #[test]
+    fn keywords_case_insensitive() {
+        assert_eq!(toks("select SELECT Select"),
+            vec![Token::Select, Token::Select, Token::Select, Token::Eof]);
+    }
+
+    #[test]
+    fn simple_select() {
+        assert_eq!(toks("SELECT * FROM users"), vec![
+            Token::Select, Token::Star, Token::From, Token::Ident("users".into()), Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn insert_into_values() {
+        assert_eq!(toks("INSERT INTO users VALUES (1, 'alice')"), vec![
+            Token::Insert, Token::Into, Token::Ident("users".into()), Token::Values,
+            Token::LParen, Token::Int(1), Token::Comma, Token::Str("alice".into()), Token::RParen,
+            Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn integers_and_negatives() {
+        assert_eq!(toks("0 42 -7"),
+            vec![Token::Int(0), Token::Int(42), Token::Int(-7), Token::Eof]);
+    }
+
+    #[test]
+    fn strings_and_escapes() {
+        assert_eq!(toks("'hello' 'it''s'"),
+            vec![Token::Str("hello".into()), Token::Str("it's".into()), Token::Eof]);
+    }
+
+    #[test]
+    fn comparison_operators() {
+        assert_eq!(toks("= < > <= >= != <>"), vec![
+            Token::Eq, Token::Lt, Token::Gt, Token::LtEq, Token::GtEq,
+            Token::NotEq, Token::NotEq, Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn create_table_types() {
+        assert_eq!(toks("CREATE TABLE t (id INTEGER, name TEXT)"), vec![
+            Token::Create, Token::Table, Token::Ident("t".into()), Token::LParen,
+            Token::Ident("id".into()), Token::Integer, Token::Comma,
+            Token::Ident("name".into()), Token::Text, Token::RParen,
+            Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn unterminated_string_is_error() {
+        assert!(tokenize("'oops").is_err());
+    }
+
+    #[test]
+    fn unknown_char_is_error() {
+        assert!(tokenize("@").is_err());
+    }
+}

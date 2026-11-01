@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.dependencies]
+crc32fast = "1.4"
+thiserror = "1"
+anyhow = "1"
+parking_lot = "0.12"
+tempfile = "3"

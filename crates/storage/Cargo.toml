@@ -1,0 +1,11 @@
+[package]
+name = "treeql-storage"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crc32fast = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

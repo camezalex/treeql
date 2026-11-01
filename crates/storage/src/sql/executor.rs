@@ -1,0 +1,805 @@
+//! Исполнитель: берёт Statement (AST) и выполняет его на Database.
+//!
+//! Один вызов `execute` = одна транзакция (begin → exec → commit | abort).
+//! Формат строки на диске: значения колонок подряд по порядку схемы.
+
+use super::parser::{BinOp, Expr, Literal, OrderBy, SelectItem, Statement};
+use super::SqlError;
+use crate::database::{Column, ColumnType, Database};
+use std::cmp::Ordering;
+
+// ---------- Value ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Text(String),
+    Null,
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::U64(n) => write!(f, "{}", n),
+            Value::I64(n) => write!(f, "{}", n),
+            Value::Text(s) => write!(f, "{}", s),
+            Value::Null => write!(f, "NULL"),
+            Value::F64(n) => write!(f, "{}", n),
+        }
+    }
+}
+
+// ---------- QueryResult ----------
+
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub message: Option<String>,
+}
+
+impl QueryResult {
+    fn select(columns: Vec<String>, rows: Vec<Vec<Value>>) -> Self {
+        Self { columns, rows, message: None }
+    }
+    fn message(msg: impl Into<String>) -> Self {
+        Self { columns: vec![], rows: vec![], message: Some(msg.into()) }
+    }
+}
+
+// ---------- Entry point ----------
+
+pub fn execute(db: &mut Database, sql: &str) -> Result<QueryResult, SqlError> {
+    let stmt = super::parse(sql)?;
+    let txn = db.begin()?;
+    match execute_in_txn(db, txn, stmt) {
+        Ok(r) => {
+            db.commit(txn)?;
+            Ok(r)
+        }
+        Err(e) => {
+            let _ = db.abort(txn);
+            Err(e)
+        }
+    }
+}
+
+fn execute_in_txn(
+    db: &mut Database,
+    txn: u64,
+    stmt: Statement,
+) -> Result<QueryResult, SqlError> {
+    match stmt {
+        Statement::CreateTable { name, columns } => {
+            let cols: Vec<Column> = columns
+                .into_iter()
+                .map(|c| Column::new(c.name, c.kind))
+                .collect();
+            db.create_table(txn, &name, &cols)?;
+            Ok(QueryResult::message(format!("Table '{}' created", name)))
+        }
+
+        Statement::DropTable { name } => {
+            if db.drop_table(txn, &name)? {
+                Ok(QueryResult::message(format!("Table '{}' dropped", name)))
+            } else {
+                Err(SqlError::Execution(format!("table '{}' not found", name)))
+            }
+        }
+
+        Statement::Insert { table, values } => {
+            let meta = db
+                .get_table(&table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+
+            let vals: Vec<Value> = values
+                .iter()
+                .map(|e| eval_expr(e, &[], &[]))
+                .collect::<Result<_, _>>()?;
+
+            let bytes = encode_row(&vals, &meta.columns)?;
+            let row_id = db.insert_row(txn, &table, &bytes)?;
+            Ok(QueryResult::message(format!(
+                "Inserted row {} into '{}'", row_id, table
+            )))
+        }
+
+        Statement::Select { table, columns, where_clause, order_by } => {
+            let meta = db
+                .get_table(&table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+
+            let has_aggregates = columns
+                .iter()
+                .any(|c| matches!(c, SelectItem::Aggregate(_, _)));
+
+            let raw = db.scan_rows(&table)?;
+            let mut rows: Vec<Vec<Value>> = raw
+                .into_iter()
+                .map(|(_, bytes)| decode_row(&bytes, &meta.columns))
+                .collect::<Result<_, _>>()?;
+
+            if let Some(w) = &where_clause {
+                let mut filtered = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if value_truthy(&eval_expr(w, &row, &meta.columns)?)? {
+                        filtered.push(row);
+                    }
+                }
+                rows = filtered;
+            }
+
+            // ---------- Ветка агрегатов ----------
+            if has_aggregates {
+                for item in &columns {
+                    if !matches!(item, SelectItem::Aggregate(_, _)) {
+                        return Err(SqlError::Execution(
+                            "cannot mix aggregate and non-aggregate columns \
+                             (GROUP BY is not supported)".into(),
+                        ));
+                    }
+                }
+                if order_by.is_some() {
+                    return Err(SqlError::Execution(
+                        "ORDER BY with aggregates is not supported".into(),
+                    ));
+                }
+
+                let mut headers = Vec::with_capacity(columns.len());
+                let mut result_row = Vec::with_capacity(columns.len());
+                for item in &columns {
+                    if let SelectItem::Aggregate(func, arg) = item {
+                        let (h, v) = compute_aggregate(*func, arg.as_deref(), &rows, &meta.columns)?;
+                        headers.push(h);
+                        result_row.push(v);
+                    }
+                }
+                return Ok(QueryResult::select(headers, vec![result_row]));
+            }
+
+            // ---------- Ветка обычного SELECT ----------
+            let (headers, project_indices) = resolve_projection(&columns, &meta.columns)?;
+
+            if let Some(OrderBy { column, ascending }) = &order_by {
+                let idx = meta
+                    .columns
+                    .iter()
+                    .position(|c| &c.name == column)
+                    .ok_or_else(|| SqlError::Execution(format!(
+                        "unknown ORDER BY column '{}'", column)))?;
+                rows.sort_by(|a, b| {
+                    let ord = compare_values(&a[idx], &b[idx]).unwrap_or(Ordering::Equal);
+                    if *ascending { ord } else { ord.reverse() }
+                });
+            }
+
+            let projected: Vec<Vec<Value>> = rows
+                .into_iter()
+                .map(|row| project_indices.iter().map(|&i| row[i].clone()).collect())
+                .collect();
+
+            Ok(QueryResult::select(headers, projected))
+        }
+        Statement::Update { table, assignments, where_clause } => {
+            let meta = db
+                .get_table(&table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+
+            // Валидация: все колонки из SET существуют
+            let mut set_indices = Vec::with_capacity(assignments.len());
+            for (col, _) in &assignments {
+                let idx = meta
+                    .columns
+                    .iter()
+                    .position(|c| &c.name == col)
+                    .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", col)))?;
+                set_indices.push(idx);
+            }
+
+            let raw = db.scan_rows(&table)?;
+            let mut updated = 0u64;
+
+            for (row_id, bytes) in raw {
+                let row = decode_row(&bytes, &meta.columns)?;
+                let matches = match &where_clause {
+                    None => true,
+                    Some(w) => value_truthy(&eval_expr(w, &row, &meta.columns)?)?,
+                };
+                if !matches {
+                    continue;
+                }
+
+                // Клонируем строку, применяем присваивания
+                let mut new_row = row.clone();
+                for ((_, expr), &idx) in assignments.iter().zip(set_indices.iter()) {
+                    new_row[idx] = eval_expr(expr, &row, &meta.columns)?;
+                }
+
+                let new_bytes = encode_row(&new_row, &meta.columns)?;
+                if db.update_row(txn, &table, row_id, &new_bytes)? {
+                    updated += 1;
+                }
+            }
+
+            Ok(QueryResult::message(format!(
+                "Updated {} rows in '{}'", updated, table
+            )))
+        }        
+        Statement::Delete { table, where_clause } => {
+            let meta = db
+                .get_table(&table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+
+            let raw = db.scan_rows(&table)?;
+            let mut deleted = 0u64;
+            for (row_id, bytes) in raw {
+                let row = decode_row(&bytes, &meta.columns)?;
+                let matches = match &where_clause {
+                    None => true,
+                    Some(w) => value_truthy(&eval_expr(w, &row, &meta.columns)?)?,
+                };
+                if matches && db.delete_row(txn, &table, row_id)? {
+                    deleted += 1;
+                }
+            }
+            Ok(QueryResult::message(format!(
+                "Deleted {} rows from '{}'", deleted, table
+            )))
+        }
+    }
+}
+
+// ---------- Projection ----------
+
+fn resolve_projection(
+    items: &[SelectItem],
+    columns: &[Column],
+) -> Result<(Vec<String>, Vec<usize>), SqlError> {
+    if items.len() == 1 && matches!(items[0], SelectItem::Star) {
+        let headers = columns.iter().map(|c| c.name.clone()).collect();
+        let indices = (0..columns.len()).collect();
+        return Ok((headers, indices));
+    }
+    let mut headers = Vec::with_capacity(items.len());
+    let mut indices = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            SelectItem::Column(name) => {
+                let i = columns
+                    .iter()
+                    .position(|c| &c.name == name)
+                    .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?;
+                headers.push(name.clone());
+                indices.push(i);
+            }
+            SelectItem::Star => {
+                return Err(SqlError::Execution(
+                    "'*' cannot be combined with other columns".into(),
+                ));
+            }
+            SelectItem::Aggregate(_, _) => {
+                return Err(SqlError::Execution(
+                    "internal: aggregate reached projection".into()
+                ));
+            }
+        }
+    }
+    Ok((headers, indices))
+}
+
+// ---------- Eval ----------
+
+fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, SqlError> {
+    match expr {
+        Expr::Literal(Literal::Int(n)) => {
+            if *n < 0 { Ok(Value::I64(*n)) } else { Ok(Value::U64(*n as u64)) }
+        }
+        Expr::Literal(Literal::Str(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Column(name) => {
+            let idx = columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?;
+            Ok(row[idx].clone())
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let l = eval_expr(left, row, columns)?;
+            let r = eval_expr(right, row, columns)?;
+            match op {
+                BinOp::And => {
+                    let lv = value_truthy(&l)?;
+                    let rv = value_truthy(&r)?;
+                    Ok(Value::U64(if lv && rv { 1 } else { 0 }))
+                }
+                BinOp::Or => {
+                    let lv = value_truthy(&l)?;
+                    let rv = value_truthy(&r)?;
+                    Ok(Value::U64(if lv || rv { 1 } else { 0 }))
+                }
+                _ => {
+                    let cmp = compare_values(&l, &r)?;
+                    let ok = match op {
+                        BinOp::Eq => cmp == Ordering::Equal,
+                        BinOp::NotEq => cmp != Ordering::Equal,
+                        BinOp::Lt => cmp == Ordering::Less,
+                        BinOp::LtEq => cmp != Ordering::Greater,
+                        BinOp::Gt => cmp == Ordering::Greater,
+                        BinOp::GtEq => cmp != Ordering::Less,
+                        _ => unreachable!(),
+                    };
+                    Ok(Value::U64(if ok { 1 } else { 0 }))
+                }
+            }
+        }
+    }
+}
+
+fn compute_aggregate(
+    func: crate::sql::parser::AggFunc,
+    col: Option<&str>,
+    rows: &[Vec<Value>],
+    columns: &[Column],
+) -> Result<(String, Value), SqlError> {
+    use crate::sql::parser::AggFunc;
+
+    let col_idx = match col {
+        Some(name) => Some(
+            columns
+                .iter()
+                .position(|c| c.name == name)
+                .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?,
+        ),
+        None => None,
+    };
+
+    match func {
+        AggFunc::Count => {
+            // Пока NULL не отличается от 0/"" — COUNT(col) == COUNT(*).
+            // См. «Ограничения» в конце.
+            let n = rows.len() as u64;
+            let header = match col {
+                Some(c) => format!("COUNT({})", c),
+                None => "COUNT(*)".into(),
+            };
+            Ok((header, Value::U64(n)))
+        }
+
+        AggFunc::Sum => {
+            let idx = col_idx.ok_or_else(|| SqlError::Execution("SUM requires a column".into()))?;
+            let mut sum: i128 = 0;
+            for row in rows {
+                match &row[idx] {
+                    Value::U64(n) => sum += *n as i128,
+                    Value::I64(n) => sum += *n as i128,
+                    Value::Null => {}
+                    _ => return Err(SqlError::Execution(format!(
+                        "SUM on non-numeric column '{}'", columns[idx].name))),
+                }
+            }
+            let v = if sum >= 0 && sum <= u64::MAX as i128 {
+                Value::U64(sum as u64)
+            } else {
+                Value::I64(sum as i64)
+            };
+            Ok((format!("SUM({})", columns[idx].name), v))
+        }
+
+        AggFunc::Avg => {
+            let idx = col_idx.ok_or_else(|| SqlError::Execution("AVG requires a column".into()))?;
+            let mut sum: f64 = 0.0;
+            let mut count: u64 = 0;
+            for row in rows {
+                match &row[idx] {
+                    Value::U64(n) => { sum += *n as f64; count += 1; }
+                    Value::I64(n) => { sum += *n as f64; count += 1; }
+                    Value::Null => {}
+                    _ => return Err(SqlError::Execution(format!(
+                        "AVG on non-numeric column '{}'", columns[idx].name))),
+                }
+            }
+            let v = if count > 0 { Value::F64(sum / count as f64) } else { Value::Null };
+            Ok((format!("AVG({})", columns[idx].name), v))
+        }
+
+        AggFunc::Min | AggFunc::Max => {
+            let is_min = matches!(func, AggFunc::Min);
+            let idx = col_idx.ok_or_else(|| SqlError::Execution(
+                "MIN/MAX requires a column".into()))?;
+            let mut best: Option<Value> = None;
+            for row in rows {
+                let v = &row[idx];
+                if matches!(v, Value::Null) { continue; }
+                best = Some(match best {
+                    None => v.clone(),
+                    Some(cur) => {
+                        let cmp = compare_values(&cur, v)?;
+                        let replace = if is_min {
+                            cmp == Ordering::Greater
+                        } else {
+                            cmp == Ordering::Less
+                        };
+                        if replace { v.clone() } else { cur }
+                    }
+                });
+            }
+            let v = best.unwrap_or(Value::Null);
+            let name = if is_min { "MIN" } else { "MAX" };
+            Ok((format!("{}({})", name, columns[idx].name), v))
+        }
+    }
+}
+
+fn value_truthy(v: &Value) -> Result<bool, SqlError> {
+    match v {
+        Value::U64(n) => Ok(*n != 0),
+        Value::I64(n) => Ok(*n != 0),
+        Value::Null => Ok(false),
+        Value::Text(_) => Err(SqlError::Execution("expected boolean, got text".into())),
+        Value::F64(n) => Ok(*n != 0.0),
+    }
+}
+
+fn compare_values(l: &Value, r: &Value) -> Result<Ordering, SqlError> {
+    match (l, r) {
+        (Value::U64(a), Value::U64(b)) => Ok(a.cmp(b)),
+        (Value::I64(a), Value::I64(b)) => Ok(a.cmp(b)),
+        (Value::U64(a), Value::I64(b)) => {
+            if *b < 0 { Ok(Ordering::Greater) } else { Ok(a.cmp(&(*b as u64))) }
+        }
+        (Value::I64(a), Value::U64(b)) => {
+            if *a < 0 { Ok(Ordering::Less) } else { Ok((*a as u64).cmp(b)) }
+        }
+        (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
+        (Value::Null, Value::Null) => Ok(Ordering::Equal),
+        (Value::F64(a), Value::F64(b)) => Ok(a.partial_cmp(b).unwrap_or(Ordering::Equal)),
+        (Value::F64(_), _) | (_, Value::F64(_)) => Err(SqlError::Execution(
+            "cannot compare floating-point with non-float".into(),
+        )),
+        _ => Err(SqlError::Execution(format!(
+            "cannot compare {:?} and {:?}", l, r
+        ))),
+    }
+}
+
+// ---------- Row encoding ----------
+
+fn encode_row(values: &[Value], columns: &[Column]) -> Result<Vec<u8>, SqlError> {
+    if values.len() != columns.len() {
+        return Err(SqlError::Execution(format!(
+            "expected {} values, got {}", columns.len(), values.len()
+        )));
+    }
+    let mut buf = Vec::new();
+    for (v, col) in values.iter().zip(columns) {
+        match (v, col.kind) {
+            (Value::U64(n), ColumnType::U64) => buf.extend_from_slice(&n.to_le_bytes()),
+            (Value::I64(n), ColumnType::U64) => {
+                if *n < 0 {
+                    return Err(SqlError::Execution(format!(
+                        "cannot insert negative {} into U64 column '{}'", n, col.name
+                    )));
+                }
+                buf.extend_from_slice(&(*n as u64).to_le_bytes());
+            }
+            (Value::Null, ColumnType::U64) => buf.extend_from_slice(&0u64.to_le_bytes()),
+            (Value::Text(s), ColumnType::Text) => {
+                let b = s.as_bytes();
+                buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                buf.extend_from_slice(b);
+            }
+            (Value::Null, ColumnType::Text) => buf.extend_from_slice(&0u32.to_le_bytes()),
+            (Value::F64(_), _) => {                      // ← ПЕРЕД catch-all
+                return Err(SqlError::Execution(
+                    "F64 values cannot be stored (computed only)".into()
+                ));
+            }
+            (v, kind) => {                               // ← catch-all ПОСЛЕДНИМ
+                return Err(SqlError::Execution(format!(
+                    "type mismatch: {:?} for column '{}' ({:?})", v, col.name, kind
+                )));
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn decode_row(bytes: &[u8], columns: &[Column]) -> Result<Vec<Value>, SqlError> {
+    let mut out = Vec::with_capacity(columns.len());
+    let mut pos = 0;
+    for col in columns {
+        match col.kind {
+            ColumnType::U64 => {
+                if pos + 8 > bytes.len() {
+                    return Err(SqlError::Execution("corrupt row: short u64".into()));
+                }
+                let n = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                out.push(Value::U64(n));
+            }
+            ColumnType::Text => {
+                if pos + 4 > bytes.len() {
+                    return Err(SqlError::Execution("corrupt row: short text header".into()));
+                }
+                let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + len > bytes.len() {
+                    return Err(SqlError::Execution("corrupt row: text overflow".into()));
+                }
+                let s = String::from_utf8(bytes[pos..pos + len].to_vec())
+                    .map_err(|e| SqlError::Execution(format!("invalid UTF-8: {}", e)))?;
+                pos += len;
+                out.push(Value::Text(s));
+            }
+            _ => {
+                return Err(SqlError::Execution(format!(
+                    "unsupported column type {:?}", col.kind
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------- Tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data.db");
+        let wal = dir.path().join("wal.log");
+        (dir, data, wal)
+    }
+
+    #[test]
+    fn create_insert_select() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+
+        execute(&mut db, "CREATE TABLE users (id INTEGER, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO users VALUES (1, 'alice')").unwrap();
+        execute(&mut db, "INSERT INTO users VALUES (2, 'bob')").unwrap();
+
+        let r = execute(&mut db, "SELECT * FROM users").unwrap();
+        assert_eq!(r.columns, vec!["id", "name"]);
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::Text("alice".into())]);
+        assert_eq!(r.rows[1], vec![Value::U64(2), Value::Text("bob".into())]);
+    }
+
+    #[test]
+    fn select_projection() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 'x')").unwrap();
+
+        let r = execute(&mut db, "SELECT b FROM t").unwrap();
+        assert_eq!(r.columns, vec!["b"]);
+        assert_eq!(r.rows, vec![vec![Value::Text("x".into())]]);
+    }
+
+    #[test]
+    fn select_where_filter() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, name TEXT)").unwrap();
+        for (i, n) in [(1, "a"), (2, "b"), (3, "c")] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({}, '{}')", i, n)).unwrap();
+        }
+
+        let r = execute(&mut db, "SELECT * FROM t WHERE id > 1").unwrap();
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0][0], Value::U64(2));
+
+        let r = execute(&mut db, "SELECT * FROM t WHERE name = 'b'").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], Value::U64(2));
+    }
+
+    #[test]
+    fn select_order_by() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for n in [5, 2, 8, 1] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT * FROM t ORDER BY n").unwrap();
+        let vals: Vec<u64> = r.rows.iter().map(|row| match row[0] {
+            Value::U64(n) => n,
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(vals, vec![1, 2, 5, 8]);
+
+        let r = execute(&mut db, "SELECT * FROM t ORDER BY n DESC").unwrap();
+        let vals: Vec<u64> = r.rows.iter().map(|row| match row[0] {
+            Value::U64(n) => n,
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(vals, vec![8, 5, 2, 1]);
+    }
+
+    #[test]
+    fn delete_matching() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for n in [1, 2, 3, 4] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "DELETE FROM t WHERE id >= 3").unwrap();
+        assert!(r.message.unwrap().contains("Deleted 2"));
+
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 2);
+    }
+
+    #[test]
+    fn drop_table() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "DROP TABLE t").unwrap();
+        assert!(execute(&mut db, "SELECT * FROM t").is_err());
+    }
+
+    #[test]
+    fn error_on_missing_table() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        assert!(execute(&mut db, "SELECT * FROM ghosts").is_err());
+    }
+
+    #[test]
+    fn error_on_wrong_arity_insert() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        assert!(execute(&mut db, "INSERT INTO t VALUES (1)").is_err());
+        assert!(execute(&mut db, "INSERT INTO t VALUES (1, 'x', 3)").is_err());
+    }
+
+    #[test]
+    fn full_scenario_persists() {
+        let (_dir, data, wal) = setup();
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            execute(&mut db, "CREATE TABLE users (id INTEGER, name TEXT)").unwrap();
+            execute(&mut db, "INSERT INTO users VALUES (1, 'alice')").unwrap();
+            execute(&mut db, "INSERT INTO users VALUES (2, 'bob')").unwrap();
+            execute(&mut db, "INSERT INTO users VALUES (3, 'carol')").unwrap();
+            execute(&mut db, "DELETE FROM users WHERE id = 2").unwrap();
+            db.flush().unwrap();
+        }
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            let r = execute(&mut db, "SELECT * FROM users ORDER BY id").unwrap();
+            assert_eq!(r.rows.len(), 2);
+            assert_eq!(r.rows[0], vec![Value::U64(1), Value::Text("alice".into())]);
+            assert_eq!(r.rows[1], vec![Value::U64(3), Value::Text("carol".into())]);
+        }
+    }
+
+    #[test]
+    fn where_with_and_or() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+        for (a, b) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({}, {})", a, b)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT * FROM t WHERE a = 1 AND b = 2").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::U64(2)]);
+
+        let r = execute(&mut db, "SELECT * FROM t WHERE a = 1 OR b = 2").unwrap();
+        assert_eq!(r.rows.len(), 3);
+    }
+    #[test]
+    fn update_with_where() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 'a')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2, 'b')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (3, 'c')").unwrap();
+
+        let r = execute(&mut db, "UPDATE t SET name = 'X' WHERE id = 2").unwrap();
+        assert!(r.message.unwrap().contains("Updated 1"));
+
+        let r = execute(&mut db, "SELECT * FROM t ORDER BY id").unwrap();
+        assert_eq!(r.rows[0][1], Value::Text("a".into()));
+        assert_eq!(r.rows[1][1], Value::Text("X".into()));
+        assert_eq!(r.rows[2][1], Value::Text("c".into()));
+    }
+
+    #[test]
+    fn update_all_rows() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in 1..=3 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap();
+        }
+        let r = execute(&mut db, "UPDATE t SET n = 0").unwrap();
+        assert!(r.message.unwrap().contains("Updated 3"));
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        for row in &r.rows {
+            assert_eq!(row[0], Value::U64(0));
+        }
+    }
+    #[test]
+    fn count_star() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 1..=5 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT COUNT(*) FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::U64(5)]]);
+        assert_eq!(r.columns, vec!["COUNT(*)"]);
+    }
+
+    #[test]
+    fn count_with_where() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in 1..=10 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT COUNT(*) FROM t WHERE n > 6").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::U64(4)]]);
+    }
+
+    #[test]
+    fn sum_and_avg() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in [10, 20, 30] { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT SUM(n) FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::U64(60)]]);
+        let r = execute(&mut db, "SELECT AVG(n) FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::F64(20.0)]]);
+    }
+
+    #[test]
+    fn min_and_max() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER, s TEXT)").unwrap();
+        for (n, s) in [(5, "b"), (1, "c"), (9, "a")] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({}, '{}')", n, s)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT MIN(n), MAX(n) FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::U64(1), Value::U64(9)]]);
+
+        let r = execute(&mut db, "SELECT MIN(s), MAX(s) FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::Text("a".into()), Value::Text("c".into())]]);
+    }
+
+    #[test]
+    fn multiple_aggregates_in_one_query() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in 1..=4 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT COUNT(*), SUM(n), MIN(n), MAX(n) FROM t").unwrap();
+        assert_eq!(r.columns, vec!["COUNT(*)", "SUM(n)", "MIN(n)", "MAX(n)"]);
+        assert_eq!(r.rows, vec![vec![Value::U64(4), Value::U64(10), Value::U64(1), Value::U64(4)]]);
+    }
+
+    #[test]
+    fn mixing_aggregate_and_column_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 'x')").unwrap();
+        assert!(execute(&mut db, "SELECT COUNT(*), a FROM t").is_err());
+    }
+}

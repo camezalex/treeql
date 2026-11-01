@@ -1,0 +1,544 @@
+//! Парсер: превращает токены в AST (Abstract Syntax Tree).
+//!
+//! Поддерживаемые операции:
+//!   CREATE TABLE <name> (<col> <type>, ...)
+//!   DROP TABLE <name>
+//!   INSERT INTO <name> VALUES (<expr>, ...)
+//!   SELECT (*|<cols>) FROM <name> [WHERE <expr>] [ORDER BY <col> [ASC|DESC]]
+//!   DELETE FROM <name> [WHERE <expr>]
+//!
+//! Выражения в WHERE: сравнения (=, !=, <, <=, >, >=), AND, OR, скобки.
+
+use super::lexer::{tokenize, Token};
+use super::SqlError;
+use crate::database::ColumnType;
+
+// ---------- AST ----------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    CreateTable { name: String, columns: Vec<ColumnDef> },
+    DropTable { name: String },
+    Insert { table: String, values: Vec<Expr> },
+    Select {
+        table: String,
+        columns: Vec<SelectItem>,
+        where_clause: Option<Expr>,
+        order_by: Option<OrderBy>,
+    },
+    Update {                                    // ← ДОБАВИТЬ
+        table: String,
+        assignments: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
+    Delete { table: String, where_clause: Option<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub kind: ColumnType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Star,
+    Column(String),
+    Aggregate(AggFunc, Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count, Sum, Avg, Min, Max,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Literal(Literal),
+    Column(String),
+    BinaryOp { left: Box<Expr>, op: BinOp, right: Box<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Int(i64),
+    Str(String),
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Eq, NotEq, Lt, LtEq, Gt, GtEq,
+    And, Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderBy {
+    pub column: String,
+    pub ascending: bool,
+}
+
+// ---------- Парсер ----------
+
+pub fn parse(sql: &str) -> Result<Statement, SqlError> {
+    let tokens = tokenize(sql)?;
+    let mut p = Parser { tokens, pos: 0 };
+    let stmt = p.parse_statement()?;
+    p.expect_eof()?;
+    Ok(stmt)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+
+    fn advance(&mut self) -> Token {
+        let t = self.tokens[self.pos].clone();
+        self.pos += 1;
+        t
+    }
+
+    fn expect(&mut self, expected: &Token) -> Result<(), SqlError> {
+        let got = self.peek().clone();
+        if &got == expected {
+            self.advance();
+            Ok(())
+        } else {
+            Err(SqlError::Parse(format!("expected {:?}, got {:?}", expected, got)))
+        }
+    }
+
+    fn expect_eof(&self) -> Result<(), SqlError> {
+        if matches!(self.peek(), Token::Eof) {
+            Ok(())
+        } else {
+            Err(SqlError::Parse(format!("unexpected trailing token: {:?}", self.peek())))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, SqlError> {
+        match self.advance() {
+            Token::Ident(s) => Ok(s),
+            other => Err(SqlError::Parse(format!("expected identifier, got {:?}", other))),
+        }
+    }
+
+    // ---------- Statements ----------
+
+    fn parse_statement(&mut self) -> Result<Statement, SqlError> {
+        match self.peek() {
+            Token::Create => self.parse_create_table(),
+            Token::Drop   => self.parse_drop_table(),
+            Token::Insert => self.parse_insert(),
+            Token::Select => self.parse_select(),
+            Token::Update => self.parse_update(),
+            Token::Delete => self.parse_delete(),
+            other => Err(SqlError::Parse(format!("expected a statement, got {:?}", other))),
+        }
+    }
+
+    fn parse_create_table(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Create)?;
+        self.expect(&Token::Table)?;
+        let name = self.expect_ident()?;
+        self.expect(&Token::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            let col_name = self.expect_ident()?;
+            let kind = match self.advance() {
+                Token::Integer => ColumnType::U64,
+                Token::Text => ColumnType::Text,
+                other => return Err(SqlError::Parse(format!(
+                    "expected column type (INTEGER or TEXT), got {:?}", other))),
+            };
+            columns.push(ColumnDef { name: col_name, kind });
+            match self.peek() {
+                Token::Comma => { self.advance(); }
+                Token::RParen => { self.advance(); break; }
+                other => return Err(SqlError::Parse(format!(
+                    "expected ',' or ')', got {:?}", other))),
+            }
+        }
+        self.eat_semicolon();
+        Ok(Statement::CreateTable { name, columns })
+    }
+
+    fn parse_drop_table(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Drop)?;
+        self.expect(&Token::Table)?;
+        let name = self.expect_ident()?;
+        self.eat_semicolon();
+        Ok(Statement::DropTable { name })
+    }
+
+    fn parse_insert(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Insert)?;
+        self.expect(&Token::Into)?;
+        let table = self.expect_ident()?;
+        self.expect(&Token::Values)?;
+        self.expect(&Token::LParen)?;
+        let mut values = Vec::new();
+        loop {
+            values.push(self.parse_expr()?);
+            match self.peek() {
+                Token::Comma => { self.advance(); }
+                Token::RParen => { self.advance(); break; }
+                other => return Err(SqlError::Parse(format!(
+                    "expected ',' or ')', got {:?}", other))),
+            }
+        }
+        self.eat_semicolon();
+        Ok(Statement::Insert { table, values })
+    }
+
+    fn parse_select(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Select)?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.parse_select_item()?);
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::From)?;
+        let table = self.expect_ident()?;
+
+        let where_clause = if matches!(self.peek(), Token::Where) {
+            self.advance();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let order_by = if matches!(self.peek(), Token::Order) {
+            self.advance();
+            self.expect(&Token::By)?;
+            let col = self.expect_ident()?;
+            let ascending = match self.peek() {
+                Token::Asc  => { self.advance(); true }
+                Token::Desc => { self.advance(); false }
+                _ => true,
+            };
+            Some(OrderBy { column: col, ascending })
+        } else {
+            None
+        };
+
+        self.eat_semicolon();
+        Ok(Statement::Select { table, columns, where_clause, order_by })
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
+        if matches!(self.peek(), Token::Star) {
+            self.advance();
+            return Ok(SelectItem::Star);
+        }
+        let ident = match self.peek() {
+            Token::Ident(s) => s.clone(),
+            other => return Err(SqlError::Parse(format!(
+                "expected column name or function, got {:?}", other))),
+        };
+        self.advance();
+
+        // Функция? — если за идентификатором идёт '('
+        if matches!(self.peek(), Token::LParen) {
+            let func = match ident.to_ascii_uppercase().as_str() {
+                "COUNT" => AggFunc::Count,
+                "SUM"   => AggFunc::Sum,
+                "AVG"   => AggFunc::Avg,
+                "MIN"   => AggFunc::Min,
+                "MAX"   => AggFunc::Max,
+                other => return Err(SqlError::Parse(format!("unknown function '{}'", other))),
+            };
+            self.advance(); // '('
+
+            let arg: Option<String> = if matches!(self.peek(), Token::Star) {
+                if !matches!(func, AggFunc::Count) {
+                    return Err(SqlError::Parse(
+                        "'*' allowed only inside COUNT(*)".into(),
+                    ));
+                }
+                self.advance();
+                None
+            } else {
+                Some(self.expect_ident()?)
+            };
+            self.expect(&Token::RParen)?;
+            return Ok(SelectItem::Aggregate(func, arg));
+        }
+
+        Ok(SelectItem::Column(ident))
+    }
+
+    fn parse_update(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Update)?;
+        let table = self.expect_ident()?;
+        self.expect(&Token::Set)?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            let val = self.parse_expr()?;
+            assignments.push((col, val));
+            if matches!(self.peek(), Token::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let where_clause = if matches!(self.peek(), Token::Where) {
+            self.advance();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.eat_semicolon();
+        Ok(Statement::Update { table, assignments, where_clause })
+    }
+
+    fn parse_delete(&mut self) -> Result<Statement, SqlError> {
+        self.expect(&Token::Delete)?;
+        self.expect(&Token::From)?;
+        let table = self.expect_ident()?;
+        let where_clause = if matches!(self.peek(), Token::Where) {
+            self.advance();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.eat_semicolon();
+        Ok(Statement::Delete { table, where_clause })
+    }
+
+    // ---------- Выражения (WHERE) ----------
+
+    fn parse_expr(&mut self) -> Result<Expr, SqlError> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, SqlError> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek(), Token::Or) {
+            self.advance();
+            let right = self.parse_and()?;
+            left = Expr::BinaryOp { left: Box::new(left), op: BinOp::Or, right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, SqlError> {
+        let mut left = self.parse_comparison()?;
+        while matches!(self.peek(), Token::And) {
+            self.advance();
+            let right = self.parse_comparison()?;
+            left = Expr::BinaryOp { left: Box::new(left), op: BinOp::And, right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, SqlError> {
+        let left = self.parse_primary()?;
+        let op = match self.peek() {
+            Token::Eq    => BinOp::Eq,
+            Token::NotEq => BinOp::NotEq,
+            Token::Lt    => BinOp::Lt,
+            Token::LtEq  => BinOp::LtEq,
+            Token::Gt    => BinOp::Gt,
+            Token::GtEq  => BinOp::GtEq,
+            _ => return Ok(left),
+        };
+        self.advance();
+        let right = self.parse_primary()?;
+        Ok(Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) })
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, SqlError> {
+        match self.peek().clone() {
+            Token::Int(n)  => { self.advance(); Ok(Expr::Literal(Literal::Int(n))) }
+            Token::Str(s)  => { self.advance(); Ok(Expr::Literal(Literal::Str(s))) }
+            Token::Null    => { self.advance(); Ok(Expr::Literal(Literal::Null)) }
+            Token::Ident(n) => { self.advance(); Ok(Expr::Column(n)) }
+            Token::LParen  => {
+                self.advance();
+                let e = self.parse_expr()?;
+                self.expect(&Token::RParen)?;
+                Ok(e)
+            }
+            other => Err(SqlError::Parse(format!(
+                "expected literal, column, or '(', got {:?}", other))),
+        }
+    }
+
+    fn eat_semicolon(&mut self) {
+        if matches!(self.peek(), Token::Semicolon) {
+            self.advance();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_create_table() {
+        let s = parse("CREATE TABLE users (id INTEGER, name TEXT)").unwrap();
+        assert_eq!(s, Statement::CreateTable {
+            name: "users".into(),
+            columns: vec![
+                ColumnDef { name: "id".into(), kind: ColumnType::U64 },
+                ColumnDef { name: "name".into(), kind: ColumnType::Text },
+            ],
+        });
+    }
+
+    #[test]
+    fn parse_simple_select() {
+        let s = parse("SELECT * FROM users").unwrap();
+        assert_eq!(s, Statement::Select {
+            table: "users".into(),
+            columns: vec![SelectItem::Star],
+            where_clause: None,
+            order_by: None,
+        });
+    }
+
+    #[test]
+    fn parse_select_with_columns() {
+        let s = parse("SELECT id, name FROM users").unwrap();
+        assert_eq!(s, Statement::Select {
+            table: "users".into(),
+            columns: vec![SelectItem::Column("id".into()), SelectItem::Column("name".into())],
+            where_clause: None,
+            order_by: None,
+        });
+    }
+
+    #[test]
+    fn parse_select_with_where() {
+        let s = parse("SELECT * FROM users WHERE id = 42").unwrap();
+        let Statement::Select { where_clause, .. } = s else { panic!() };
+        assert_eq!(where_clause, Some(Expr::BinaryOp {
+            left: Box::new(Expr::Column("id".into())),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Int(42))),
+        }));
+    }
+
+    #[test]
+    fn parse_where_and_or() {
+        let s = parse("SELECT * FROM t WHERE a = 1 AND b < 2 OR c >= 3").unwrap();
+        let Statement::Select { where_clause, .. } = s else { panic!() };
+        // (a = 1 AND b < 2) OR c >= 3
+        let w = where_clause.unwrap();
+        match w {
+            Expr::BinaryOp { op: BinOp::Or, .. } => {}
+            other => panic!("expected OR at top, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_order_by() {
+        let s = parse("SELECT * FROM t ORDER BY name DESC").unwrap();
+        let Statement::Select { order_by, .. } = s else { panic!() };
+        assert_eq!(order_by, Some(OrderBy { column: "name".into(), ascending: false }));
+    }
+
+    #[test]
+    fn parse_insert() {
+        let s = parse("INSERT INTO users VALUES (1, 'alice', NULL)").unwrap();
+        assert_eq!(s, Statement::Insert {
+            table: "users".into(),
+            values: vec![
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Str("alice".into())),
+                Expr::Literal(Literal::Null),
+            ],
+        });
+    }
+
+    #[test]
+    fn parse_delete() {
+        let s = parse("DELETE FROM users WHERE id > 10").unwrap();
+        assert!(matches!(s, Statement::Delete { .. }));
+    }
+
+    #[test]
+    fn parse_drop() {
+        let s = parse("DROP TABLE users").unwrap();
+        assert_eq!(s, Statement::DropTable { name: "users".into() });
+    }
+
+    #[test]
+    fn parse_error_on_garbage() {
+        assert!(parse("GARBAGE HERE").is_err());
+        assert!(parse("SELECT FROM users").is_err());
+        assert!(parse("CREATE TABLE t (id)").is_err()); // нет типа колонки
+    }
+
+    #[test]
+    fn parse_with_semicolon() {
+        assert!(parse("SELECT * FROM users;").is_ok());
+    }
+
+    #[test]
+    fn parse_update_with_where() {
+        let s = parse("UPDATE users SET name = 'bob' WHERE id = 42").unwrap();
+        assert_eq!(s, Statement::Update {
+            table: "users".into(),
+            assignments: vec![("name".into(), Expr::Literal(Literal::Str("bob".into())))],
+            where_clause: Some(Expr::BinaryOp {
+                left: Box::new(Expr::Column("id".into())),
+                op: BinOp::Eq,
+                right: Box::new(Expr::Literal(Literal::Int(42))),
+            }),
+        });
+    }
+
+    #[test]
+    fn parse_update_multiple_assignments() {
+        let s = parse("UPDATE t SET a = 1, b = 'x'").unwrap();
+        let Statement::Update { assignments, where_clause, .. } = s else { panic!() };
+        assert_eq!(assignments.len(), 2);
+        assert!(where_clause.is_none());
+    }
+
+    #[test]
+    fn parse_count_star() {
+        let s = parse("SELECT COUNT(*) FROM users").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        assert_eq!(columns, vec![SelectItem::Aggregate(AggFunc::Count, None)]);
+    }
+
+    #[test]
+    fn parse_count_column() {
+        let s = parse("SELECT COUNT(id) FROM users").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        assert_eq!(columns, vec![SelectItem::Aggregate(AggFunc::Count, Some("id".into()))]);
+    }
+
+    #[test]
+    fn parse_sum_avg_min_max() {
+        let s = parse("SELECT SUM(a), AVG(b), MIN(c), MAX(d) FROM t").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        assert_eq!(columns.len(), 4);
+        assert!(matches!(columns[0], SelectItem::Aggregate(AggFunc::Sum, Some(_))));
+        assert!(matches!(columns[1], SelectItem::Aggregate(AggFunc::Avg, Some(_))));
+        assert!(matches!(columns[2], SelectItem::Aggregate(AggFunc::Min, Some(_))));
+        assert!(matches!(columns[3], SelectItem::Aggregate(AggFunc::Max, Some(_))));
+    }
+
+    #[test]
+    fn parse_unknown_function_is_error() {
+        assert!(parse("SELECT FOO(x) FROM t").is_err());
+        assert!(parse("SELECT SUM(*) FROM t").is_err());
+    }
+}

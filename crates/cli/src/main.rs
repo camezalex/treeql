@@ -1,0 +1,330 @@
+//! TreeQL CLI — командная строка для работы с базой.
+//!
+//! Запуск:
+//!   cargo run -p treeql-cli --bin treeql
+//!   cargo run -p treeql-cli --bin treeql -- --db mydata.db
+//!   cargo run -p treeql-cli --bin treeql -- -e "SELECT * FROM users"
+//!
+//! В интерактивном режиме:
+//!   treeql> CREATE TABLE users (id INTEGER, name TEXT);
+//!   treeql> INSERT INTO users VALUES (1, 'alice');
+//!   treeql> SELECT * FROM users;
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use treeql_storage::database::Database;
+use treeql_storage::sql::{execute, QueryResult, SqlError};
+
+fn main() {
+    let mut db_path = PathBuf::from("treeql.db");
+    let mut execute_sql: Option<String> = None;
+
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --db requires a path");
+                    std::process::exit(1);
+                }
+                db_path = PathBuf::from(&args[i]);
+            }
+            "-e" | "--execute" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --execute requires SQL");
+                    std::process::exit(1);
+                }
+                execute_sql = Some(args[i].clone());
+            }
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
+            other => {
+                eprintln!("unknown argument: {}", other);
+                eprintln!("try: treeql --help");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let wal_path = db_path.with_extension("wal");
+
+    let mut db = match Database::open(&db_path, &wal_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: failed to open database: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(sql) = execute_sql {
+        let ok = run_sql(&mut db, &sql);
+        flush_on_exit(&mut db);
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    println!("TreeQL 0.1.0 — база: {:?}", db_path);
+    println!("Введите .help для справки, .quit для выхода.");
+    interactive_loop(&mut db);
+    flush_on_exit(&mut db);
+}
+
+fn interactive_loop(db: &mut Database) {
+    let stdin = io::stdin();
+    let mut buf = String::new();
+    loop {
+        if buf.is_empty() {
+            print!("treeql> ");
+        } else {
+            print!("    ...> ");
+        }
+        if io::stdout().flush().is_err() {
+            break;
+        }
+
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
+            Err(_) => break,
+        }
+
+        // Мета-команды работают только если буфер пуст
+        // (иначе `;` в SQL-строке может быть случайно перехвачен)
+        if buf.is_empty() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed {
+                ".quit" | ".exit" => break,
+                ".help" => { print_repl_help(); continue; }
+                ".tables" => { list_tables(db); continue; }
+                _ if trimmed.starts_with(".schema ") => {
+                    let name = trimmed[".schema ".len()..].trim();
+                    show_schema(db, name);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        buf.push_str(&line);
+
+        if statement_complete(&buf) {
+            let sql = std::mem::take(&mut buf);
+            let sql = sql.trim();
+            if !sql.is_empty() {
+                let _ = run_sql(db, sql);
+            }
+        }
+    }
+}
+
+/// Возвращает true, если в буфере есть `;` вне одинарных кавычек.
+/// Поддерживает SQL-экранирование `''` внутри строки.
+fn statement_complete(buf: &str) -> bool {
+    let bytes = buf.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_string && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 1; // пропускаем экранированную кавычку
+                } else {
+                    in_string = !in_string;
+                }
+            }
+            b';' if !in_string => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn run_sql(db: &mut Database, sql: &str) -> bool {
+    match execute(db, sql) {
+        Ok(result) => {
+            print_result(&result);
+            true
+        }
+        Err(SqlError::Lex(msg)) => {
+            eprintln!("SQL error (lexer): {}", msg);
+            false
+        }
+        Err(SqlError::Parse(msg)) => {
+            eprintln!("SQL error (parser): {}", msg);
+            false
+        }
+        Err(SqlError::Execution(msg)) => {
+            eprintln!("SQL error: {}", msg);
+            false
+        }
+        Err(SqlError::Database(e)) => {
+            eprintln!("database error: {}", e);
+            false
+        }
+    }
+}
+
+fn print_result(result: &QueryResult) {
+    if let Some(msg) = &result.message {
+        println!("{}", msg);
+        return;
+    }
+    if result.columns.is_empty() {
+        println!("(empty result)");
+        return;
+    }
+
+    let mut widths: Vec<usize> = result.columns.iter().map(|c| c.len()).collect();
+    for row in &result.rows {
+        for (i, v) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(v.to_string().len());
+            }
+        }
+    }
+
+    let separator: String = widths
+        .iter()
+        .map(|w| format!("+{}", "-".repeat(w + 2)))
+        .collect::<String>()
+        + "+";
+
+    println!("{}", separator);
+    let header: String = result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("| {:<w$} ", c, w = widths[i]))
+        .collect::<String>()
+        + "|";
+    println!("{}", header);
+    println!("{}", separator);
+
+    for row in &result.rows {
+        let line: String = row
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("| {:<w$} ", v.to_string(), w = widths[i]))
+            .collect::<String>()
+            + "|";
+        println!("{}", line);
+    }
+    println!("{}", separator);
+    let n = result.rows.len();
+    println!("({} row{})", n, if n == 1 { "" } else { "s" });
+}
+
+fn list_tables(db: &mut Database) {
+    match db.list_tables() {
+        Ok(tables) if tables.is_empty() => println!("(no tables)"),
+        Ok(tables) => {
+            for t in tables {
+                println!("{} ({} columns, {} rows so far)", t.name, t.columns.len(), t.next_row_id - 1);
+            }
+        }
+        Err(e) => eprintln!("error: {}", e),
+    }
+}
+
+fn show_schema(db: &mut Database, name: &str) {
+    match db.get_table(name) {
+        Ok(Some(t)) => {
+            println!("Table: {}", t.name);
+            for c in &t.columns {
+                println!("  {:20} {:?}", c.name, c.kind);
+            }
+        }
+        Ok(None) => eprintln!("table '{}' not found", name),
+        Err(e) => eprintln!("error: {}", e),
+    }
+}
+
+fn flush_on_exit(db: &mut Database) {
+    if let Err(e) = db.flush() {
+        eprintln!("warning: flush on exit failed: {}", e);
+    }
+}
+
+fn print_help() {
+    println!("TreeQL 0.1.0 — учебная СУБД");
+    println!();
+    println!("Usage: treeql [OPTIONS]");
+    println!();
+    println!("Options:");
+    println!("  --db <path>        Путь к файлу базы (default: treeql.db)");
+    println!("  -e, --execute <SQL> Выполнить SQL и выйти");
+    println!("  -h, --help         Эта справка");
+    println!();
+    println!("Interactive commands:");
+    println!("  .help              Эта справка");
+    println!("  .tables            Список таблиц");
+    println!("  .schema <name>     Схема таблицы");
+    println!("  .quit / .exit      Выход");
+}
+
+fn print_repl_help() {
+    println!("Мета-команды:");
+    println!("  .help              Эта справка");
+    println!("  .tables            Список таблиц");
+    println!("  .schema <name>     Схема таблицы");
+    println!("  .quit / .exit      Выход");
+    println!();
+    println!("Поддерживаемый SQL:");
+    println!("  CREATE TABLE <name> (<col> INTEGER|TEXT, ...)");
+    println!("  DROP TABLE <name>");
+    println!("  INSERT INTO <name> VALUES (<expr>, ...)");
+    println!("  SELECT (*|<cols>) FROM <name> [WHERE <expr>] [ORDER BY <col> [ASC|DESC]]");
+    println!("  DELETE FROM <name> [WHERE <expr>]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_statement() {
+        assert!(statement_complete("SELECT * FROM t;"));
+        assert!(statement_complete("  SELECT 1;  "));
+    }
+
+    #[test]
+    fn incomplete_statement() {
+        assert!(!statement_complete("SELECT * FROM t"));
+        assert!(!statement_complete(""));
+        assert!(!statement_complete("SELECT"));
+    }
+
+    #[test]
+    fn multiline_statement() {
+        assert!(!statement_complete("SELECT id, name\n"));
+        assert!(!statement_complete("SELECT id, name\nFROM t\n"));
+        assert!(statement_complete("SELECT id, name\nFROM t\nWHERE id > 1;"));
+    }
+
+    #[test]
+    fn semicolon_inside_string_does_not_terminate() {
+        assert!(!statement_complete("INSERT INTO t VALUES (1, 'a;b'"));
+        assert!(statement_complete("INSERT INTO t VALUES (1, 'a;b');"));
+    }
+
+    #[test]
+    fn escaped_quote_inside_string() {
+        // 'it''s' — одна строка с апострофом, ; снаружи
+        assert!(statement_complete("INSERT INTO t VALUES ('it''s');"));
+        // незакрытая строка — не завершено
+        assert!(!statement_complete("SELECT * FROM t WHERE name = 'a;b"));
+    }
+}

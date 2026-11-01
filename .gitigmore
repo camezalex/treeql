@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local database files (не коммитим рабочие данные)
+*.db
+*.db-wal
+*.db-shm
+treeql.db
+treeql.wal
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Env
+.env
