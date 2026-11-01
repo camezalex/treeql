@@ -246,6 +246,12 @@ fn show_schema(db: &mut Database, name: &str) {
             for c in &t.columns {
                 println!("  {:20} {:?}", c.name, c.kind);
             }
+            if !t.indexes.is_empty() {
+                println!("Indexes:");
+                for i in &t.indexes {
+                    println!("  {} on ({})", i.name, i.column);
+                }
+            }
         }
         Ok(None) => eprintln!("table '{}' not found", name),
         Err(e) => eprintln!("error: {}", e),
@@ -289,6 +295,8 @@ fn print_repl_help() {
     println!("  SELECT (*|<cols>) FROM <name> [WHERE <expr>] [ORDER BY <col> [ASC|DESC]]");
     println!("  DELETE FROM <name> [WHERE <expr>]");
     println!("  EXPLAIN <stmt>     Показать план выполнения запроса");
+    println!("  CREATE INDEX <name> ON <table> (<column>)");
+    println!("  DROP INDEX <name>");
 }
 
 #[cfg(test)]

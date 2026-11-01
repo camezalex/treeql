@@ -5,8 +5,9 @@
 
 use super::parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem, Statement};
 use super::SqlError;
-use crate::database::{Column, ColumnType, Database};
+use crate::database::{Column, ColumnType, Database, IndexMeta, TableMeta};
 use std::cmp::Ordering;
+
 
 // ---------- Value ----------
 
@@ -252,6 +253,76 @@ fn execute_in_txn(
             )))
         }
         Statement::Explain(inner) => explain_result(&inner, db),
+        Statement::CreateIndex { name, table, column } => {
+            let meta = db
+                .get_table(&table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+
+            if meta.indexes.iter().any(|i| i.name == name) {
+                return Err(SqlError::Execution(format!("index '{}' already exists", name)));
+            }
+
+            let col_idx = meta
+                .columns
+                .iter()
+                .position(|c| c.name == column)
+                .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", column)))?;
+
+            if meta.columns[col_idx].kind != ColumnType::U64 {
+                return Err(SqlError::Execution(
+                    "indexes on non-INTEGER columns are not supported in v1".into(),
+                ));
+            }
+
+            // Собрать пары (column_value → [row_id, ...])
+            let mut pairs: std::collections::BTreeMap<u64, Vec<u64>> =
+                std::collections::BTreeMap::new();
+            let raw = db.scan_rows(&table)?;
+            for (row_id, bytes) in raw {
+                let row = decode_row(&bytes, &meta.columns)?;
+                if let Value::U64(v) = &row[col_idx] {
+                    pairs.entry(*v).or_default().push(row_id);
+                }
+            }
+
+            // Построить B-tree индекса
+            let idx_root = db.create_index_btree(txn)?;
+            for (key, row_ids) in pairs {
+                let mut packed = Vec::with_capacity(row_ids.len() * 8);
+                for r in &row_ids {
+                    packed.extend_from_slice(&r.to_le_bytes());
+                }
+                db.insert_into_btree(txn, idx_root, key, &packed)?;
+            }
+
+            // Обновить метаданные таблицы
+            db.add_index_meta(txn, meta.id, IndexMeta {
+                name: name.clone(),
+                column: column.clone(),
+                root: idx_root,
+            })?;
+
+            Ok(QueryResult::message(format!(
+                "Index '{}' created on {}({})", name, table, column
+            )))
+        }
+
+        Statement::DropIndex { name } => {
+            // Найти таблицу, которая содержит этот индекс
+            let tables = db.list_tables()?;
+            let mut owner: Option<TableMeta> = None;
+            for t in &tables {
+                if t.indexes.iter().any(|i| i.name == name) {
+                    owner = Some(t.clone());
+                    break;
+                }
+            }
+            let mut meta = owner
+                .ok_or_else(|| SqlError::Execution(format!("index '{}' not found", name)))?;
+            meta.indexes.retain(|i| i.name != name);
+            db.replace_table_meta(txn, &meta)?;
+            Ok(QueryResult::message(format!("Index '{}' dropped", name)))
+        }
     }
 }
 
@@ -646,6 +717,15 @@ fn build_plan(
 
             out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
         }
+        Statement::CreateIndex { name, table, column } => {
+            out.push(format!(
+                "{}CreateIndex(name=\"{}\", table=\"{}\", column=\"{}\")",
+                indent, name, table, column
+            ));
+        }
+        Statement::DropIndex { name } => {
+            out.push(format!("{}DropIndex(name=\"{}\")", indent, name));
+        }
     }
     Ok(())
 }
@@ -999,5 +1079,63 @@ mod tests {
         let mut db = Database::open(&data, &wal).unwrap();
         execute(&mut db, "EXPLAIN CREATE TABLE t (id INTEGER)").unwrap();
         assert!(db.get_table("t").unwrap().is_none());
+    }
+
+    #[test]
+    fn create_index_and_show_in_meta() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE users (id INTEGER, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO users VALUES (1, 'a')").unwrap();
+        execute(&mut db, "INSERT INTO users VALUES (2, 'b')").unwrap();
+        execute(&mut db, "INSERT INTO users VALUES (1, 'c')").unwrap();
+        execute(&mut db, "CREATE INDEX idx_users_id ON users (id)").unwrap();
+        let meta = db.get_table("users").unwrap().unwrap();
+        assert_eq!(meta.indexes.len(), 1);
+        assert_eq!(meta.indexes[0].name, "idx_users_id");
+        assert_eq!(meta.indexes[0].column, "id");
+    }
+
+    #[test]
+    fn create_index_on_text_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (name TEXT)").unwrap();
+        assert!(execute(&mut db, "CREATE INDEX idx ON t (name)").is_err());
+    }
+
+    #[test]
+    fn duplicate_index_name_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        assert!(execute(&mut db, "CREATE INDEX idx ON t (id)").is_err());
+    }
+
+    #[test]
+    fn drop_index() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "DROP INDEX idx").unwrap();
+        let meta = db.get_table("t").unwrap().unwrap();
+        assert!(meta.indexes.is_empty());
+    }
+
+    #[test]
+    fn indexes_persist_across_reopen() {
+        let (_dir, data, wal) = setup();
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+            execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+            db.flush().unwrap();
+        }
+        let mut db = Database::open(&data, &wal).unwrap();
+        let meta = db.get_table("t").unwrap().unwrap();
+        assert_eq!(meta.indexes.len(), 1);
+        assert_eq!(meta.indexes[0].name, "idx");
     }
 }   

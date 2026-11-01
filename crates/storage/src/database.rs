@@ -66,12 +66,20 @@ impl Column {
 }
 
 #[derive(Clone, Debug)]
+pub struct IndexMeta {
+    pub name: String,
+    pub column: String,
+    pub root: PageId,
+}
+
+#[derive(Clone, Debug)]
 pub struct TableMeta {
     pub id: u64,
     pub name: String,
     pub root: PageId,
     pub next_row_id: u64,
     pub columns: Vec<Column>,
+    pub indexes: Vec<IndexMeta>,
 }
 
 impl TableMeta {
@@ -89,6 +97,17 @@ impl TableMeta {
             buf.extend_from_slice(&(cb.len() as u16).to_le_bytes());
             buf.extend_from_slice(cb);
             buf.push(c.kind as u8);
+        }
+        // Индексы (формат v2 — совместим сзади)
+        buf.extend_from_slice(&(self.indexes.len() as u16).to_le_bytes());
+        for idx in &self.indexes {
+            let nb = idx.name.as_bytes();
+            buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(nb);
+            let cb = idx.column.as_bytes();
+            buf.extend_from_slice(&(cb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(cb);
+            buf.extend_from_slice(&idx.root.to_le_bytes());
         }
         if buf.len() > 2000 {
             return Err(DatabaseError::MetaTooLarge);
@@ -127,7 +146,36 @@ impl TableMeta {
             p += 1;
             columns.push(Column { name: cn, kind });
         }
-        Ok(TableMeta { id: id_key, name, root, next_row_id, columns })
+        // Индексы — опционально (обратная совместимость)
+        let mut indexes = Vec::new();
+        if p + 2 <= bytes.len() {
+            let nidx = read_u16(bytes, &mut p) as usize;
+            for _ in 0..nidx {
+                if p + 2 > bytes.len() {
+                    return Err(DatabaseError::CorruptCatalog(id_key));
+                }
+                let nl = read_u16(bytes, &mut p) as usize;
+                if p + nl > bytes.len() {
+                    return Err(DatabaseError::CorruptCatalog(id_key));
+                }
+                let iname = String::from_utf8(bytes[p..p + nl].to_vec())
+                    .map_err(|_| DatabaseError::CorruptCatalog(id_key))?;
+                p += nl;
+                if p + 2 > bytes.len() {
+                    return Err(DatabaseError::CorruptCatalog(id_key));
+                }
+                let cl = read_u16(bytes, &mut p) as usize;
+                if p + cl + 8 > bytes.len() {
+                    return Err(DatabaseError::CorruptCatalog(id_key));
+                }
+                let cname = String::from_utf8(bytes[p..p + cl].to_vec())
+                    .map_err(|_| DatabaseError::CorruptCatalog(id_key))?;
+                p += cl;
+                let iroot = read_u64(bytes, &mut p);
+                indexes.push(IndexMeta { name: iname, column: cname, root: iroot });
+            }
+        }
+        Ok(TableMeta { id: id_key, name, root, next_row_id, columns, indexes })
     }
 }
 
@@ -236,6 +284,7 @@ impl Database {
             root: table.root(),
             next_row_id: 1,
             columns: columns.to_vec(),
+            indexes: Vec::new(),
         };
 
         // Вставляем в каталог
@@ -352,6 +401,54 @@ impl Database {
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let mut tree = BTree::open(meta.root);
         Ok(tree.delete(&mut self.pool, txn, row_id)?)
+    }
+        /// Создать пустой B-tree для индекса (страницы под него).
+    pub fn create_index_btree(&mut self, txn: TxnId) -> Result<PageId, DatabaseError> {
+        let tree = BTree::create(&mut self.pool, txn)?;
+        Ok(tree.root())
+    }
+
+    /// Вставить пару (key, value) в B-tree с указанным корнем.
+    /// Публичная обёртка, чтобы SQL-слой не лез в приватный pool.
+    pub fn insert_into_btree(
+        &mut self,
+        txn: TxnId,
+        root: PageId,
+        key: u64,
+        value: &[u8],
+    ) -> Result<(), DatabaseError> {
+        let mut tree = BTree::open(root);
+        tree.insert(&mut self.pool, txn, key, value)?;
+        Ok(())
+    }
+
+    /// Добавить индекс в метаданные таблицы.
+    pub fn add_index_meta(
+        &mut self,
+        txn: TxnId,
+        table_id: u64,
+        idx: IndexMeta,
+    ) -> Result<(), DatabaseError> {
+        let mut meta = self
+            .list_tables()?
+            .into_iter()
+            .find(|t| t.id == table_id)
+            .ok_or_else(|| DatabaseError::CorruptCatalog(table_id))?;
+        meta.indexes.push(idx);
+        let mut catalog = BTree::open(self.superblock.catalog_root);
+        catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+        Ok(())
+    }
+
+    /// Заменить метаданные таблицы целиком.
+    pub fn replace_table_meta(
+        &mut self,
+        txn: TxnId,
+        meta: &TableMeta,
+    ) -> Result<(), DatabaseError> {
+        let mut catalog = BTree::open(self.superblock.catalog_root);
+        catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+        Ok(())
     }
 }
 

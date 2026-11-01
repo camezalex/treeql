@@ -32,7 +32,9 @@ pub enum Statement {
         where_clause: Option<Expr>,
     },
     Delete { table: String, where_clause: Option<Expr> },
-    Explain(Box<Statement>),                    // ← добавлено
+    Explain(Box<Statement>),   
+    CreateIndex { name: String, table: String, column: String },
+    DropIndex { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,13 +136,29 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement, SqlError> {
         match self.peek() {
-            Token::Explain => {                                  // ← добавлено
+            Token::Explain => {
                 self.advance();
                 let inner = self.parse_statement()?;
                 Ok(Statement::Explain(Box::new(inner)))
             }
-            Token::Create => self.parse_create_table(),
-            Token::Drop   => self.parse_drop_table(),
+            Token::Create => {
+                self.advance();
+                match self.advance() {
+                    Token::Table => self.parse_create_table_body(),
+                    Token::Index => self.parse_create_index_body(),
+                    other => Err(SqlError::Parse(format!(
+                        "expected TABLE or INDEX after CREATE, got {:?}", other))),
+                }
+            }
+            Token::Drop => {
+                self.advance();
+                match self.advance() {
+                    Token::Table => self.parse_drop_table_body(),
+                    Token::Index => self.parse_drop_index_body(),
+                    other => Err(SqlError::Parse(format!(
+                        "expected TABLE or INDEX after DROP, got {:?}", other))),
+                }
+            }
             Token::Insert => self.parse_insert(),
             Token::Select => self.parse_select(),
             Token::Update => self.parse_update(),
@@ -149,9 +167,7 @@ impl Parser {
         }
     }
 
-    fn parse_create_table(&mut self) -> Result<Statement, SqlError> {
-        self.expect(&Token::Create)?;
-        self.expect(&Token::Table)?;
+    fn parse_create_table_body(&mut self) -> Result<Statement, SqlError> {
         let name = self.expect_ident()?;
         self.expect(&Token::LParen)?;
         let mut columns = Vec::new();
@@ -175,12 +191,27 @@ impl Parser {
         Ok(Statement::CreateTable { name, columns })
     }
 
-    fn parse_drop_table(&mut self) -> Result<Statement, SqlError> {
-        self.expect(&Token::Drop)?;
-        self.expect(&Token::Table)?;
+    fn parse_drop_table_body(&mut self) -> Result<Statement, SqlError> {
         let name = self.expect_ident()?;
         self.eat_semicolon();
         Ok(Statement::DropTable { name })
+    }
+
+    fn parse_create_index_body(&mut self) -> Result<Statement, SqlError> {
+        let name = self.expect_ident()?;
+        self.expect(&Token::On)?;
+        let table = self.expect_ident()?;
+        self.expect(&Token::LParen)?;
+        let column = self.expect_ident()?;
+        self.expect(&Token::RParen)?;
+        self.eat_semicolon();
+        Ok(Statement::CreateIndex { name, table, column })
+    }
+
+    fn parse_drop_index_body(&mut self) -> Result<Statement, SqlError> {
+        let name = self.expect_ident()?;
+        self.eat_semicolon();
+        Ok(Statement::DropIndex { name })
     }
 
     fn parse_insert(&mut self) -> Result<Statement, SqlError> {
@@ -554,5 +585,21 @@ mod tests {
         assert!(matches!(s, Statement::Explain(_)));
         let s = parse("EXPLAIN INSERT INTO t VALUES (1)").unwrap();
         assert!(matches!(s, Statement::Explain(_)));
+    }
+
+    #[test]
+    fn parse_create_index() {
+        let s = parse("CREATE INDEX idx_users_id ON users (id)").unwrap();
+        assert_eq!(s, Statement::CreateIndex {
+            name: "idx_users_id".into(),
+            table: "users".into(),
+            column: "id".into(),
+        });
+    }
+
+    #[test]
+    fn parse_drop_index() {
+        let s = parse("DROP INDEX idx_users_id").unwrap();
+        assert_eq!(s, Statement::DropIndex { name: "idx_users_id".into() });
     }
 }

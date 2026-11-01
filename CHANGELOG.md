@@ -8,6 +8,12 @@
 ## [Unreleased]
 
 ### Added
+- `CREATE INDEX <name> ON <table> (<column>)` — индекс B-tree по INTEGER-колонке (v1: равенство, без UNIQUE)
+- `DROP INDEX <name>`
+- `IndexMeta` в каталоге таблицы; `.schema <name>` показывает индексы
+- Обратная совместимость: старые файлы `treeql.db` (без индексов) читаются корректно
+
+### Added
 - `EXPLAIN <stmt>` — печать плана выполнения запроса без его выполнения
   - Поддержка SELECT (Project → Sort → Filter → SeqScan, агрегаты), INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE
   - Проверка существования таблицы до построения плана
