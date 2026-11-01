@@ -1,0 +1,57 @@
+# Changelog
+
+Все значимые изменения проекта TreeQL.
+
+Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
+проект придерживается [Semantic Versioning](https://semver.org/lang/ru/).
+
+## [Unreleased]
+
+### Added
+- Заготовка для `EXPLAIN` (планировщик запросов)
+
+## [0.1.0] — 2026-11-01
+
+Первый рабочий релиз: учебная реляционная СУБД на Rust.
+
+### Added
+
+**Storage engine:**
+- `Page`: фиксированный блок 4 KiB с заголовком, CRC32-checksum и валидацией
+- `FilePager`: чтение/запись/аллокация страниц с fsync-точкой durability
+- `Wal`: журнал операций (Begin/Update/Commit/Abort) с CRC-валидацией записей
+- `recover()`: воспроизведение закоммиченных транзакций после краха, откат незакоммиченных
+- `BufferPool`: LRU-кэш с pin/unpin, интеграция WAL-first (страница не пишется на диск, пока запись не в WAL)
+- `BTree`: B+ tree с insert/get/scan/delete, split при переполнении
+- `Database`: superblock (страница 0), каталог таблиц, CRUD строк
+
+**SQL:**
+- Лексер: ключевые слова, идентификаторы, числа, строки с экранированием `''`
+- Парсер: AST для CREATE TABLE, DROP TABLE, INSERT, SELECT, UPDATE, DELETE
+- Исполнитель: WHERE-фильтрация, ORDER BY (ASC/DESC), проекция колонок
+- Агрегаты: COUNT, SUM, AVG, MIN, MAX (без GROUP BY)
+- Типы: INTEGER (U64), TEXT
+
+**CLI:**
+- REPL с многострочным SQL (накопление до `;` вне строковых литералов)
+- Мета-команды: `.help`, `.tables`, `.schema <name>`, `.quit`
+- Неинтерактивный режим: `treeql -e "SELECT * FROM users"`
+- Печать результатов ASCII-таблицей
+
+**Тесты:**
+- 80 тестов: unit (page, pager, wal, buffer pool, btree, database, sql) + integration (cli)
+- Покрытие гарантий: durability после commit, потеря незакоммиченных, WAL-recovery, torn write
+
+### Известные ограничения
+
+- Нет индексов по колонкам (WHERE — всегда полный scan)
+- Нет MVCC (одна транзакция за раз)
+- WAL не сжимается (нет checkpointing)
+- `DROP TABLE` не освобождает страницы (page-free-list — TODO)
+- NULL хранится как `0`/`""` (нет полной NULL-семантики)
+- Нет GROUP BY, JOIN, UPDATE с выражениями
+- Нет сетевого протокола (только локальный файл)
+- Нет репликации, backup/restore
+
+[Unreleased]: https://github.com/ВАШ_ЛОГИН/treeql/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ВАШ_ЛОГИН/treeql/releases/tag/v0.1.0
