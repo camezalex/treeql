@@ -288,6 +288,7 @@ fn print_repl_help() {
     println!("  INSERT INTO <name> VALUES (<expr>, ...)");
     println!("  SELECT (*|<cols>) FROM <name> [WHERE <expr>] [ORDER BY <col> [ASC|DESC]]");
     println!("  DELETE FROM <name> [WHERE <expr>]");
+    println!("  EXPLAIN <stmt>     Показать план выполнения запроса");
 }
 
 #[cfg(test)]

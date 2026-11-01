@@ -3,7 +3,7 @@
 //! Один вызов `execute` = одна транзакция (begin → exec → commit | abort).
 //! Формат строки на диске: значения колонок подряд по порядку схемы.
 
-use super::parser::{BinOp, Expr, Literal, OrderBy, SelectItem, Statement};
+use super::parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem, Statement};
 use super::SqlError;
 use crate::database::{Column, ColumnType, Database};
 use std::cmp::Ordering;
@@ -53,6 +53,9 @@ impl QueryResult {
 
 pub fn execute(db: &mut Database, sql: &str) -> Result<QueryResult, SqlError> {
     let stmt = super::parse(sql)?;
+    if let Statement::Explain(inner) = &stmt {
+        return explain_result(inner, db);
+    }
     let txn = db.begin()?;
     match execute_in_txn(db, txn, stmt) {
         Ok(r) => {
@@ -248,6 +251,7 @@ fn execute_in_txn(
                 "Deleted {} rows from '{}'", deleted, table
             )))
         }
+        Statement::Explain(inner) => explain_result(&inner, db),
     }
 }
 
@@ -543,6 +547,138 @@ fn decode_row(bytes: &[u8], columns: &[Column]) -> Result<Vec<Value>, SqlError> 
     Ok(out)
 }
 
+fn explain_result(stmt: &Statement, db: &mut Database) -> Result<QueryResult, SqlError> {
+    let mut lines = Vec::new();
+    build_plan(stmt, db, 0, &mut lines)?;
+    let body = lines
+        .iter()
+        .map(|l| format!("  {}", l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(QueryResult::message(format!("Query plan:\n{}", body)))
+}
+
+fn build_plan(
+    stmt: &Statement,
+    db: &mut Database,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), SqlError> {
+    let indent = "  ".repeat(depth);
+    match stmt {
+        Statement::Explain(_) => {
+            return Err(SqlError::Execution("nested EXPLAIN is not allowed".into()));
+        }
+        Statement::CreateTable { name, columns } => {
+            out.push(format!("{}CreateTable(name=\"{}\", cols={})", indent, name, columns.len()));
+        }
+        Statement::DropTable { name } => {
+            out.push(format!("{}DropTable(name=\"{}\")", indent, name));
+        }
+        Statement::Insert { table, values } => {
+            require_table(db, table)?;
+            out.push(format!(
+                "{}Insert(table=\"{}\", values={})",
+                indent, table, values.len()
+            ));
+        }
+        Statement::Update { table, assignments, where_clause } => {
+            require_table(db, table)?;
+            out.push(format!(
+                "{}Update(table=\"{}\", assignments={})",
+                indent, table, assignments.len()
+            ));
+            if let Some(w) = where_clause {
+                out.push(format!("{}  Filter({})", indent, format_expr(w)));
+            }
+            out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
+        }
+        Statement::Delete { table, where_clause } => {
+            require_table(db, table)?;
+            out.push(format!("{}Delete(table=\"{}\")", indent, table));
+            if let Some(w) = where_clause {
+                out.push(format!("{}  Filter({})", indent, format_expr(w)));
+            }
+            out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
+        }
+        Statement::Select { table, columns, where_clause, order_by } => {
+            require_table(db, table)?;
+
+            // Project — верхний уровень (что вернуть)
+            let proj: Vec<String> = columns
+                .iter()
+                .map(|c| match c {
+                    SelectItem::Star => "*".to_string(),
+                    SelectItem::Column(n) => n.clone(),
+                    SelectItem::Aggregate(f, arg) => {
+                        let name = match f {
+                            AggFunc::Count => "COUNT",
+                            AggFunc::Sum => "SUM",
+                            AggFunc::Avg => "AVG",
+                            AggFunc::Min => "MIN",
+                            AggFunc::Max => "MAX",
+                        };
+                        match arg {
+                            Some(c) => format!("{}({})", name, c),
+                            None => format!("{}(*)", name),
+                        }
+                    }
+                })
+                .collect();
+            out.push(format!("{}Project([{}])", indent, proj.join(", ")));
+
+            if columns.iter().any(|c| matches!(c, SelectItem::Aggregate(_, _))) {
+                out.push(format!("{}  Aggregate(no GROUP BY)", indent));
+            }
+
+            if let Some(OrderBy { column, ascending }) = order_by {
+                out.push(format!(
+                    "{}  Sort(by=\"{}\", dir={})",
+                    indent,
+                    column,
+                    if *ascending { "ASC" } else { "DESC" }
+                ));
+            }
+
+            if let Some(w) = where_clause {
+                out.push(format!("{}  Filter({})", indent, format_expr(w)));
+            }
+
+            out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
+        }
+    }
+    Ok(())
+}
+
+fn require_table(db: &mut Database, name: &str) -> Result<(), SqlError> {
+    if db.get_table(name)?.is_none() {
+        return Err(SqlError::Execution(format!("table '{}' not found", name)));
+    }
+    Ok(())
+}
+
+fn format_expr(e: &Expr) -> String {
+    match e {
+        Expr::Literal(Literal::Int(n)) => format!("{}", n),
+        Expr::Literal(Literal::Str(s)) => format!("'{}'", s),
+        Expr::Literal(Literal::Null) => "NULL".into(),
+        Expr::Column(n) => n.clone(),
+        Expr::BinaryOp { left, op, right } => {
+            let op_s = match op {
+                BinOp::Eq => "=",
+                BinOp::NotEq => "!=",
+                BinOp::Lt => "<",
+                BinOp::LtEq => "<=",
+                BinOp::Gt => ">",
+                BinOp::GtEq => ">=",
+                BinOp::And => "AND",
+                BinOp::Or => "OR",
+            };
+            format!("{} {} {}", format_expr(left), op_s, format_expr(right))
+        }
+    }
+}
+
 // ---------- Tests ----------
 
 #[cfg(test)]
@@ -802,4 +938,66 @@ mod tests {
         execute(&mut db, "INSERT INTO t VALUES (1, 'x')").unwrap();
         assert!(execute(&mut db, "SELECT COUNT(*), a FROM t").is_err());
     }
-}
+
+    #[test]
+    fn explain_select_simple() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        let r = execute(&mut db, "EXPLAIN SELECT * FROM t").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("Project([*])"));
+        assert!(msg.contains("SeqScan(table=\"t\")"));
+    }
+
+    #[test]
+    fn explain_with_filter_and_sort() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        let r = execute(&mut db,
+            "EXPLAIN SELECT id FROM t WHERE id > 5 ORDER BY id DESC").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("Project([id])"));
+        assert!(msg.contains("Sort(by=\"id\", dir=DESC)"));
+        assert!(msg.contains("Filter(id > 5)"));
+        assert!(msg.contains("SeqScan(table=\"t\")"));
+    }
+
+    #[test]
+    fn explain_with_aggregate() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        let r = execute(&mut db, "EXPLAIN SELECT COUNT(*) FROM t").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("Project([COUNT(*)])"));
+        assert!(msg.contains("Aggregate(no GROUP BY)"));
+    }
+
+    #[test]
+    fn explain_insert() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER)").unwrap();
+        let r = execute(&mut db, "EXPLAIN INSERT INTO t VALUES (1, 2)").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("Insert(table=\"t\", values=2)"));
+    }
+
+    #[test]
+    fn explain_missing_table_errors() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        assert!(execute(&mut db, "EXPLAIN SELECT * FROM ghosts").is_err());
+    }
+
+    #[test]
+    fn explain_does_not_execute() {
+        // EXPLAIN CREATE TABLE не должен создавать таблицу
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "EXPLAIN CREATE TABLE t (id INTEGER)").unwrap();
+        assert!(db.get_table("t").unwrap().is_none());
+    }
+}   

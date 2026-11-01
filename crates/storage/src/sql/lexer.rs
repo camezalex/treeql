@@ -10,7 +10,7 @@ pub enum Token {
     // Ключевые слова
     Create, Table, Insert, Into, Values, Select, From, Where,
     Order, By, Asc, Desc, Delete, Drop, Null, Not,
-    And, Or, Update, Set, 
+    And, Or, Update, Set, Explain,
     // Типы колонок
     Integer, Text,
     // Знаки препинания / операторы
@@ -141,6 +141,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "OR"      => Token::Or,
                 "UPDATE"  => Token::Update,
                 "SET"     => Token::Set,
+                "EXPLAIN" => Token::Explain,
                 _ => Token::Ident(word.to_string()),
             };
             tokens.push(tok);

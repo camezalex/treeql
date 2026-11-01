@@ -26,12 +26,13 @@ pub enum Statement {
         where_clause: Option<Expr>,
         order_by: Option<OrderBy>,
     },
-    Update {                                    // ← ДОБАВИТЬ
+    Update {
         table: String,
         assignments: Vec<(String, Expr)>,
         where_clause: Option<Expr>,
     },
     Delete { table: String, where_clause: Option<Expr> },
+    Explain(Box<Statement>),                    // ← добавлено
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +134,11 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement, SqlError> {
         match self.peek() {
+            Token::Explain => {                                  // ← добавлено
+                self.advance();
+                let inner = self.parse_statement()?;
+                Ok(Statement::Explain(Box::new(inner)))
+            }
             Token::Create => self.parse_create_table(),
             Token::Drop   => self.parse_drop_table(),
             Token::Insert => self.parse_insert(),
@@ -540,5 +546,13 @@ mod tests {
     fn parse_unknown_function_is_error() {
         assert!(parse("SELECT FOO(x) FROM t").is_err());
         assert!(parse("SELECT SUM(*) FROM t").is_err());
+    }
+
+    #[test]
+    fn parse_explain() {
+        let s = parse("EXPLAIN SELECT * FROM users").unwrap();
+        assert!(matches!(s, Statement::Explain(_)));
+        let s = parse("EXPLAIN INSERT INTO t VALUES (1)").unwrap();
+        assert!(matches!(s, Statement::Explain(_)));
     }
 }
