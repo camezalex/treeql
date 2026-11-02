@@ -8,6 +8,20 @@
 ## [Unreleased]
 
 ### Added
+- `INSERT` / `UPDATE` / `DELETE` обновляют **все** индексы таблицы:
+  - INSERT добавляет `row_id` в список по ключу
+  - DELETE убирает `row_id` (и удаляет ключ, если список пуст)
+  - UPDATE обрабатывает смену значения колонки: убирает из старого ключа, добавляет в новый
+- Публичные методы `Database::get_from_btree` / `delete_from_btree` для SQL-слоя
+
+### Fixed
+- Индексы больше не «отстают» от данных после первой операции записи
+
+### Known Issues
+- `EXPLAIN`: Sort/Filter/SeqScan печатаются на одном уровне (косметика; будет исправлено при добавлении `IndexScan`)
+- `WHERE` ещё не использует индексы — поиск всегда `SeqScan`
+
+### Added
 - `CREATE INDEX <name> ON <table> (<column>)` — индекс B-tree по INTEGER-колонке (v1: равенство, без UNIQUE)
 - `DROP INDEX <name>`
 - `IndexMeta` в каталоге таблицы; `.schema <name>` показывает индексы

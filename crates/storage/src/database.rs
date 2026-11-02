@@ -422,6 +422,27 @@ impl Database {
         Ok(())
     }
 
+    /// Прочитать значение по ключу из B-tree с указанным корнем.
+    pub fn get_from_btree(
+        &mut self,
+        root: PageId,
+        key: u64,
+    ) -> Result<Option<Vec<u8>>, DatabaseError> {
+        let tree = BTree::open(root);
+        Ok(tree.get(&mut self.pool, key)?)
+    }
+
+    /// Удалить ключ из B-tree с указанным корнем.
+    pub fn delete_from_btree(
+        &mut self,
+        txn: TxnId,
+        root: PageId,
+        key: u64,
+    ) -> Result<bool, DatabaseError> {
+        let mut tree = BTree::open(root);
+        Ok(tree.delete(&mut self.pool, txn, key)?)
+    }
+
     /// Добавить индекс в метаданные таблицы.
     pub fn add_index_meta(
         &mut self,

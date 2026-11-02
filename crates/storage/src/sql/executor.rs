@@ -7,6 +7,7 @@ use super::parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem, Statemen
 use super::SqlError;
 use crate::database::{Column, ColumnType, Database, IndexMeta, TableMeta};
 use std::cmp::Ordering;
+use crate::wal::TxnId;
 
 
 // ---------- Value ----------
@@ -105,6 +106,7 @@ fn execute_in_txn(
 
             let bytes = encode_row(&vals, &meta.columns)?;
             let row_id = db.insert_row(txn, &table, &bytes)?;
+            update_indexes_for_row(db, txn, &meta, row_id, &vals, true)?;
             Ok(QueryResult::message(format!(
                 "Inserted row {} into '{}'", row_id, table
             )))
@@ -221,8 +223,12 @@ fn execute_in_txn(
                     new_row[idx] = eval_expr(expr, &row, &meta.columns)?;
                 }
 
+                // Убрать из индексов по старым значениям
+                update_indexes_for_row(db, txn, &meta, row_id, &row, false)?;
                 let new_bytes = encode_row(&new_row, &meta.columns)?;
                 if db.update_row(txn, &table, row_id, &new_bytes)? {
+                    // Добавить в индексы по новым значениям
+                    update_indexes_for_row(db, txn, &meta, row_id, &new_row, true)?;
                     updated += 1;
                 }
             }
@@ -244,8 +250,12 @@ fn execute_in_txn(
                     None => true,
                     Some(w) => value_truthy(&eval_expr(w, &row, &meta.columns)?)?,
                 };
-                if matches && db.delete_row(txn, &table, row_id)? {
-                    deleted += 1;
+                if matches {
+                    // Убрать из индексов ДО удаления (пока строка ещё читается)
+                    update_indexes_for_row(db, txn, &meta, row_id, &row, false)?;
+                    if db.delete_row(txn, &table, row_id)? {
+                        deleted += 1;
+                    }
                 }
             }
             Ok(QueryResult::message(format!(
@@ -759,6 +769,73 @@ fn format_expr(e: &Expr) -> String {
     }
 }
 
+fn update_index_entry(
+    db: &mut Database,
+    txn: TxnId,
+    root: crate::page::PageId,
+    key: u64,
+    row_id: u64,
+    add: bool,
+) -> Result<(), SqlError> {
+    let existing = db.get_from_btree(root, key)?;
+    let mut row_ids: Vec<u64> = existing
+        .as_deref()
+        .map(|bytes| {
+            bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if add {
+        if !row_ids.contains(&row_id) {
+            row_ids.push(row_id);
+            row_ids.sort_unstable();
+        } else {
+            return Ok(());
+        }
+    } else {
+        row_ids.retain(|&r| r != row_id);
+        if row_ids.is_empty() {
+            db.delete_from_btree(txn, root, key)?;
+            return Ok(());
+        }
+    }
+
+    let mut packed = Vec::with_capacity(row_ids.len() * 8);
+    for r in &row_ids {
+        packed.extend_from_slice(&r.to_le_bytes());
+    }
+    db.insert_into_btree(txn, root, key, &packed)?;
+    Ok(())
+}
+
+/// Обновить все индексы таблицы для одной строки.
+fn update_indexes_for_row(
+    db: &mut Database,
+    txn: TxnId,
+    meta: &TableMeta,
+    row_id: u64,
+    row: &[Value],
+    add: bool,
+) -> Result<(), SqlError> {
+    for idx in &meta.indexes {
+        let col_idx = meta
+            .columns
+            .iter()
+            .position(|c| c.name == idx.column)
+            .ok_or_else(|| SqlError::Execution(format!(
+                "index '{}' refers to unknown column '{}'", idx.name, idx.column
+            )))?;
+        if let Value::U64(v) = row[col_idx] {
+            update_index_entry(db, txn, idx.root, v, row_id, add)?;
+        }
+        // Не-U64 / NULL — в v1 пропускаем (индексы только для INTEGER)
+    }
+    Ok(())
+}
+
 // ---------- Tests ----------
 
 #[cfg(test)]
@@ -1138,4 +1215,84 @@ mod tests {
         assert_eq!(meta.indexes.len(), 1);
         assert_eq!(meta.indexes[0].name, "idx");
     }
+
+        #[test]
+    fn insert_updates_index() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (42)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (42)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (7)").unwrap();
+
+        // Читаем индекс напрямую
+        let meta = db.get_table("t").unwrap().unwrap();
+        let idx_root = meta.indexes[0].root;
+        let list_42 = db.get_from_btree(idx_root, 42).unwrap().unwrap();
+        let ids_42: Vec<u64> = list_42.chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(ids_42.len(), 2);
+
+        let list_7 = db.get_from_btree(idx_root, 7).unwrap().unwrap();
+        let ids_7: Vec<u64> = list_7.chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(ids_7.len(), 1);
+
+        assert!(db.get_from_btree(idx_root, 999).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_updates_index() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (42)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (42)").unwrap();
+
+        execute(&mut db, "DELETE FROM t WHERE id = 42").unwrap();
+
+        let meta = db.get_table("t").unwrap().unwrap();
+        let idx_root = meta.indexes[0].root;
+        assert!(db.get_from_btree(idx_root, 42).unwrap().is_none());
+    }
+
+    #[test]
+    fn update_shifts_index_key() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2)").unwrap();
+        execute(&mut db, "UPDATE t SET id = 10 WHERE id = 1").unwrap();
+
+        let meta = db.get_table("t").unwrap().unwrap();
+        let idx_root = meta.indexes[0].root;
+
+        // Старого ключа 1 нет, есть 2 и 10
+        assert!(db.get_from_btree(idx_root, 1).unwrap().is_none());
+        assert!(db.get_from_btree(idx_root, 2).unwrap().is_some());
+        assert!(db.get_from_btree(idx_root, 10).unwrap().is_some());
+    }
+
+    #[test]
+    fn index_survives_reopen_with_data() {
+        let (_dir, data, wal) = setup();
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+            execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+            execute(&mut db, "INSERT INTO t VALUES (100, 'a')").unwrap();
+            execute(&mut db, "INSERT INTO t VALUES (200, 'b')").unwrap();
+            db.flush().unwrap();
+        }
+        let mut db = Database::open(&data, &wal).unwrap();
+        let meta = db.get_table("t").unwrap().unwrap();
+        let idx_root = meta.indexes[0].root;
+        assert!(db.get_from_btree(idx_root, 100).unwrap().is_some());
+        assert!(db.get_from_btree(idx_root, 200).unwrap().is_some());
+    }
+
 }   
