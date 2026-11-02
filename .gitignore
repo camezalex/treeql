@@ -6,8 +6,11 @@
 *.db
 *.db-wal
 *.db-shm
+*.wal
 treeql.db
 treeql.wal
+verify.db
+verify.wal
 
 # OS / editor
 .DS_Store

@@ -100,7 +100,8 @@ fn interactive_loop(db: &mut Database) {
         // Мета-команды работают только если буфер пуст
         // (иначе `;` в SQL-строке может быть случайно перехвачен)
         if buf.is_empty() {
-            let trimmed = line.trim();
+            // Отрезаем хвостовую ';' — .schema users; должно работать
+            let trimmed = line.trim().trim_end_matches(';').trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -153,6 +154,10 @@ fn statement_complete(buf: &str) -> bool {
 }
 
 fn run_sql(db: &mut Database, sql: &str) -> bool {
+    let sql = sql.trim().trim_end_matches(';').trim_end_matches(';').trim();
+    if sql.is_empty() {
+        return true;
+    }
     match execute(db, sql) {
         Ok(result) => {
             print_result(&result);
@@ -335,5 +340,12 @@ mod tests {
         assert!(statement_complete("INSERT INTO t VALUES ('it''s');"));
         // незакрытая строка — не завершено
         assert!(!statement_complete("SELECT * FROM t WHERE name = 'a;b"));
+    }
+
+    #[test]
+    fn strip_trailing_semicolons() {
+        assert_eq!("SELECT 1;".trim_end_matches(';').trim(), "SELECT 1");
+        assert_eq!("SELECT 1;;".trim_end_matches(';').trim(), "SELECT 1");
+        assert_eq!("SELECT 1".trim_end_matches(';').trim(), "SELECT 1");
     }
 }
