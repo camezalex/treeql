@@ -340,10 +340,11 @@ impl Database {
 
         let mut tree = BTree::open(meta.root);
         tree.insert(&mut self.pool, txn, row_id, data)?;
+        meta.root = tree.root();           // ← КРИТИЧЕСКИЙ ФИКС: сохранить root после возможного split
 
-        // Обновить next_row_id в каталоге
         let mut catalog = BTree::open(self.superblock.catalog_root);
         catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+        self.superblock.catalog_root = catalog.root();  // ← то же самое для каталога (на будущее)
 
         Ok(row_id)
     }
@@ -355,15 +356,21 @@ impl Database {
         row_id: u64,
         data: &[u8],
     ) -> Result<bool, DatabaseError> {
-        let meta = self
+        let mut meta = self
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let mut tree = BTree::open(meta.root);
-        // Не создаём новую строку, если её нет — UPDATE не INSERT.
         if tree.get(&mut self.pool, row_id)?.is_none() {
             return Ok(false);
         }
         tree.insert(&mut self.pool, txn, row_id, data)?;
+        let new_root = tree.root();
+        if new_root != meta.root {
+            meta.root = new_root;
+            let mut catalog = BTree::open(self.superblock.catalog_root);
+            catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+            self.superblock.catalog_root = catalog.root();
+        }
         Ok(true)
     }
 
@@ -410,16 +417,33 @@ impl Database {
 
     /// Вставить пару (key, value) в B-tree с указанным корнем.
     /// Публичная обёртка, чтобы SQL-слой не лез в приватный pool.
+    /// Вставить пару в B-tree. Возвращает **актуальный** root — он может
+    /// отличаться от `root`, если при вставке произошёл split корня.
     pub fn insert_into_btree(
         &mut self,
         txn: TxnId,
         root: PageId,
         key: u64,
         value: &[u8],
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<PageId, DatabaseError> {
         let mut tree = BTree::open(root);
         tree.insert(&mut self.pool, txn, key, value)?;
-        Ok(())
+        Ok(tree.root())
+    }
+
+        /// Вставить много пар в B-tree за **одно** открытие.
+    /// Возвращает финальный root.
+    pub fn bulk_insert_btree(
+        &mut self,
+        txn: TxnId,
+        root: PageId,
+        pairs: Vec<(u64, Vec<u8>)>,
+    ) -> Result<PageId, DatabaseError> {
+        let mut tree = BTree::open(root);
+        for (k, v) in pairs {
+            tree.insert(&mut self.pool, txn, k, &v)?;
+        }
+        Ok(tree.root())
     }
 
     /// Прочитать значение по ключу из B-tree с указанным корнем.
@@ -660,5 +684,23 @@ mod tests {
 
         assert_eq!(db.get_row("t", rid).unwrap(), Some(b"new".to_vec()));
         assert_eq!(db.get_row("t", 999).unwrap(), None);
+    }
+
+     #[test]
+    fn many_rows_survive_root_split() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.commit(txn).unwrap();
+
+        let txn = db.begin().unwrap();
+        for i in 0..1000u64 {
+            db.insert_row(txn, "t", format!("row{}", i).as_bytes()).unwrap();
+        }
+        db.commit(txn).unwrap();
+
+        let rows = db.scan_rows("t").unwrap();
+        assert_eq!(rows.len(), 1000, "root split lost data — bug is back");
     }
 }

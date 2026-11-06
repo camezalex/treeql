@@ -106,7 +106,11 @@ fn execute_in_txn(
 
             let bytes = encode_row(&vals, &meta.columns)?;
             let row_id = db.insert_row(txn, &table, &bytes)?;
-            update_indexes_for_row(db, txn, &meta, row_id, &vals, true)?;
+            // Обновить индексы
+            let mut meta = meta;
+            if update_indexes_for_row(db, txn, &mut meta, row_id, &vals, true)? {
+                db.replace_table_meta(txn, &meta)?;
+            }
             Ok(QueryResult::message(format!(
                 "Inserted row {} into '{}'", row_id, table
             )))
@@ -121,7 +125,12 @@ fn execute_in_txn(
                 .iter()
                 .any(|c| matches!(c, SelectItem::Aggregate(_, _)));
 
-            let raw = db.scan_rows(&table)?;
+            // Источник строк: индекс, если подходит; иначе SeqScan
+            let raw: Vec<(u64, Vec<u8>)> =
+                match try_index_lookup(db, &meta, &where_clause)? {
+                    Some(rows) => rows,
+                    None => db.scan_rows(&table)?,
+                };
             let mut rows: Vec<Vec<Value>> = raw
                 .into_iter()
                 .map(|(_, bytes)| decode_row(&bytes, &meta.columns))
@@ -224,12 +233,17 @@ fn execute_in_txn(
                 }
 
                 // Убрать из индексов по старым значениям
-                update_indexes_for_row(db, txn, &meta, row_id, &row, false)?;
+                let mut meta_mut = meta.clone();
+                let ch1 = update_indexes_for_row(db, txn, &mut meta_mut, row_id, &row, false)?;
                 let new_bytes = encode_row(&new_row, &meta.columns)?;
                 if db.update_row(txn, &table, row_id, &new_bytes)? {
-                    // Добавить в индексы по новым значениям
-                    update_indexes_for_row(db, txn, &meta, row_id, &new_row, true)?;
+                    let ch2 = update_indexes_for_row(db, txn, &mut meta_mut, row_id, &new_row, true)?;
+                    if ch1 || ch2 {
+                        db.replace_table_meta(txn, &meta_mut)?;
+                    }
                     updated += 1;
+                } else if ch1 {
+                    db.replace_table_meta(txn, &meta_mut)?;
                 }
             }
 
@@ -251,8 +265,10 @@ fn execute_in_txn(
                     Some(w) => value_truthy(&eval_expr(w, &row, &meta.columns)?)?,
                 };
                 if matches {
-                    // Убрать из индексов ДО удаления (пока строка ещё читается)
-                    update_indexes_for_row(db, txn, &meta, row_id, &row, false)?;
+                    let mut meta_mut = meta.clone();
+                    if update_indexes_for_row(db, txn, &mut meta_mut, row_id, &row, false)? {
+                        db.replace_table_meta(txn, &meta_mut)?;
+                    }
                     if db.delete_row(txn, &table, row_id)? {
                         deleted += 1;
                     }
@@ -296,14 +312,17 @@ fn execute_in_txn(
             }
 
             // Построить B-tree индекса
-            let idx_root = db.create_index_btree(txn)?;
+            // Построить B-tree индекса — одна операция, финальный root
+            let empty_root = db.create_index_btree(txn)?;
+            let mut bulk: Vec<(u64, Vec<u8>)> = Vec::with_capacity(pairs.len());
             for (key, row_ids) in pairs {
                 let mut packed = Vec::with_capacity(row_ids.len() * 8);
                 for r in &row_ids {
                     packed.extend_from_slice(&r.to_le_bytes());
                 }
-                db.insert_into_btree(txn, idx_root, key, &packed)?;
+                bulk.push((key, packed));
             }
+            let idx_root = db.bulk_insert_btree(txn, empty_root, bulk)?;
 
             // Обновить метаданные таблицы
             db.add_index_meta(txn, meta.id, IndexMeta {
@@ -420,6 +439,97 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
             }
         }
     }
+}
+
+/// Попытаться найти `column = literal` на верхнем уровне WHERE,
+/// для которого есть индекс. Возвращает (имя колонки, значение-литерал).
+fn extract_eq_column_literal(expr: &Expr) -> Option<(String, Literal)> {
+    match expr {
+        Expr::BinaryOp { left, op: BinOp::Eq, right } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(c), Expr::Literal(l)) => Some((c.clone(), l.clone())),
+            (Expr::Literal(l), Expr::Column(c)) => Some((c.clone(), l.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Попробовать выполнить SELECT через индекс.
+///
+/// Возвращает:
+/// - `Some(rows)` — индекс использован; `rows` может быть пустым (ключа нет).
+/// - `None` — индекс не подходит; вызывающий код должен сделать SeqScan.
+fn try_index_lookup(
+    db: &mut Database,
+    meta: &TableMeta,
+    where_clause: &Option<Expr>,
+) -> Result<Option<Vec<(u64, Vec<u8>)>>, SqlError> {
+    let Some(expr) = where_clause else { return Ok(None); };
+
+    let (col_name, key_lit) = match extract_eq_column_literal(expr) {
+        Some(x) => x,
+        None => return Ok(None),
+    };
+
+    let Some(idx) = meta.indexes.iter().find(|i| i.column == col_name) else {
+        return Ok(None);
+    };
+
+    // Индексы в v1 — только для U64
+    let col_idx = meta
+        .columns
+        .iter()
+        .position(|c| c.name == col_name)
+        .ok_or_else(|| SqlError::Execution(format!(
+            "index '{}' refers to unknown column '{}'", idx.name, idx.column
+        )))?;
+    if meta.columns[col_idx].kind != ColumnType::U64 {
+        return Ok(None);
+    }
+
+    let key: u64 = match key_lit {
+        Literal::Int(n) if n >= 0 => n as u64,
+        Literal::Int(_) => return Ok(Some(vec![])),   // отрицательное → пусто для U64
+        _ => return Ok(None),                         // Str / Null → fallback
+    };
+
+    let Some(packed) = db.get_from_btree(idx.root, key)? else {
+        return Ok(Some(vec![]));
+    };
+
+    let row_ids: Vec<u64> = packed
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    let mut out = Vec::with_capacity(row_ids.len());
+    for rid in row_ids {
+        if let Some(bytes) = db.get_row(&meta.name, rid)? {
+            out.push((rid, bytes));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Для EXPLAIN: возвращает имя индекса, если запрос пойдёт через IndexScan.
+fn find_usable_index<'a>(
+    meta: &'a TableMeta,
+    where_clause: &Option<Expr>,
+) -> Option<(&'a IndexMeta, String)> {
+    let expr = where_clause.as_ref()?;
+    let (col_name, lit) = extract_eq_column_literal(expr)?;
+    let idx = meta.indexes.iter().find(|i| i.column == col_name)?;
+    // Проверить, что тип колонки U64 и литерал — неотрицательный Int
+    let col_idx = meta.columns.iter().position(|c| c.name == col_name)?;
+    if meta.columns[col_idx].kind != ColumnType::U64 {
+        return None;
+    }
+    let cond = match &lit {
+        Literal::Int(n) if *n >= 0 => format!("{} = {}", col_name, n),
+        Literal::Int(n) => format!("{} = {} (no match: negative)", col_name, n),
+        _ => return None,
+    };
+    Some((idx, cond))
 }
 
 fn compute_aggregate(
@@ -721,11 +831,21 @@ fn build_plan(
                 ));
             }
 
-            if let Some(w) = where_clause {
-                out.push(format!("{}  Filter({})", indent, format_expr(w)));
+            // Выбор источника: IndexScan или SeqScan
+                        let meta_for_plan = db
+                .get_table(table)?
+                .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
+            if let Some((idx, cond)) = find_usable_index(&meta_for_plan, where_clause) {
+                out.push(format!(
+                    "{}  IndexScan(index=\"{}\", condition=\"{}\")",
+                    indent, idx.name, cond
+                ));
+            } else {
+                if let Some(w) = where_clause {
+                    out.push(format!("{}  Filter({})", indent, format_expr(w)));
+                }
+                out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
             }
-
-            out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
         }
         Statement::CreateIndex { name, table, column } => {
             out.push(format!(
@@ -769,6 +889,9 @@ fn format_expr(e: &Expr) -> String {
     }
 }
 
+/// Возвращает `(root_changed, new_root)`. `root_changed == true`, если
+/// при вставке произошёл split корня — тогда вызывающий должен обновить
+/// метаданные таблицы (новый root).
 fn update_index_entry(
     db: &mut Database,
     txn: TxnId,
@@ -776,7 +899,7 @@ fn update_index_entry(
     key: u64,
     row_id: u64,
     add: bool,
-) -> Result<(), SqlError> {
+) -> Result<(bool, crate::page::PageId), SqlError> {
     let existing = db.get_from_btree(root, key)?;
     let mut row_ids: Vec<u64> = existing
         .as_deref()
@@ -789,17 +912,20 @@ fn update_index_entry(
         .unwrap_or_default();
 
     if add {
-        if !row_ids.contains(&row_id) {
-            row_ids.push(row_id);
-            row_ids.sort_unstable();
-        } else {
-            return Ok(());
+        if row_ids.contains(&row_id) {
+            return Ok((false, root));
         }
+        row_ids.push(row_id);
+        row_ids.sort_unstable();
     } else {
+        let before = row_ids.len();
         row_ids.retain(|&r| r != row_id);
         if row_ids.is_empty() {
             db.delete_from_btree(txn, root, key)?;
-            return Ok(());
+            return Ok((false, root));
+        }
+        if row_ids.len() == before {
+            return Ok((false, root));   // ничего не изменилось
         }
     }
 
@@ -807,20 +933,24 @@ fn update_index_entry(
     for r in &row_ids {
         packed.extend_from_slice(&r.to_le_bytes());
     }
-    db.insert_into_btree(txn, root, key, &packed)?;
-    Ok(())
+    let new_root = db.insert_into_btree(txn, root, key, &packed)?;
+    Ok((new_root != root, new_root))
 }
 
 /// Обновить все индексы таблицы для одной строки.
+/// Обновить все индексы. Если какой-то root изменился (split корня),
+/// обновляет `meta.indexes[i].root`. Возвращает `true`, если meta изменилась —
+/// вызывающий должен сохранить meta в каталоге (`db.replace_table_meta`).
 fn update_indexes_for_row(
     db: &mut Database,
     txn: TxnId,
-    meta: &TableMeta,
+    meta: &mut TableMeta,
     row_id: u64,
     row: &[Value],
     add: bool,
-) -> Result<(), SqlError> {
-    for idx in &meta.indexes {
+) -> Result<bool, SqlError> {
+    let mut changed = false;
+    for idx in meta.indexes.iter_mut() {
         let col_idx = meta
             .columns
             .iter()
@@ -829,12 +959,17 @@ fn update_indexes_for_row(
                 "index '{}' refers to unknown column '{}'", idx.name, idx.column
             )))?;
         if let Value::U64(v) = row[col_idx] {
-            update_index_entry(db, txn, idx.root, v, row_id, add)?;
+            let (root_changed, new_root) =
+                update_index_entry(db, txn, idx.root, v, row_id, add)?;
+            if root_changed {
+                idx.root = new_root;
+                changed = true;
+            }
         }
-        // Не-U64 / NULL — в v1 пропускаем (индексы только для INTEGER)
     }
-    Ok(())
+    Ok(changed)
 }
+
 
 // ---------- Tests ----------
 
@@ -1293,6 +1428,133 @@ mod tests {
         let idx_root = meta.indexes[0].root;
         assert!(db.get_from_btree(idx_root, 100).unwrap().is_some());
         assert!(db.get_from_btree(idx_root, 200).unwrap().is_some());
+    }
+
+        #[test]
+    fn index_scan_returns_correct_rows() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        for i in 0..1000u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({}, 'v{}')", i, i)).unwrap();
+        }
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+
+        let r = execute(&mut db, "SELECT s FROM t WHERE id = 500").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], Value::Text("v500".into()));
+    }
+
+    #[test]
+    fn index_scan_duplicates() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (7, 'a')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (7, 'b')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (7, 'c')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (8, 'd')").unwrap();
+
+        let mut r = execute(&mut db, "SELECT s FROM t WHERE id = 7").unwrap();
+        r.rows.sort_by(|a, b| format!("{:?}", a).cmp(&format!("{:?}", b)));
+        assert_eq!(r.rows.len(), 3);
+    }
+
+    #[test]
+    fn index_scan_no_match() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (42)").unwrap();
+        let r = execute(&mut db, "SELECT * FROM t WHERE id = 999").unwrap();
+        assert_eq!(r.rows.len(), 0);
+    }
+
+    #[test]
+    fn index_scan_after_update_and_delete() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for (n, s) in [(1, "a"), (2, "b"), (3, "c")] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({}, '{}')", n, s)).unwrap();
+        }
+        execute(&mut db, "UPDATE t SET id = 20 WHERE id = 2").unwrap();
+        execute(&mut db, "DELETE FROM t WHERE id = 3").unwrap();
+
+        assert!(execute(&mut db, "SELECT * FROM t WHERE id = 2").unwrap().rows.is_empty());
+        let r = execute(&mut db, "SELECT s FROM t WHERE id = 20").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], Value::Text("b".into()));
+        assert!(execute(&mut db, "SELECT * FROM t WHERE id = 3").unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn non_indexed_where_falls_back_to_scan() {
+        // WHERE name = 'x' при индексе по id — индекс не подходит
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 'hello')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2, 'world')").unwrap();
+
+        let r = execute(&mut db, "SELECT * FROM t WHERE s = 'hello'").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], Value::U64(1));
+    }
+
+    #[test]
+    fn range_where_falls_back_to_scan() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in 1..=10u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT * FROM t WHERE id > 5").unwrap();
+        assert_eq!(r.rows.len(), 5);
+    }
+
+    #[test]
+    fn explain_shows_index_scan() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        let r = execute(&mut db, "EXPLAIN SELECT * FROM t WHERE id = 5").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("IndexScan(index=\"idx\", condition=\"id = 5\")"));
+        assert!(!msg.contains("SeqScan"));
+    }
+
+    #[test]
+    fn explain_shows_seq_scan_when_no_index() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        // Без индекса
+        let r = execute(&mut db, "EXPLAIN SELECT * FROM t WHERE id = 5").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("SeqScan"));
+        assert!(!msg.contains("IndexScan"));
+    }
+
+    #[test]
+    fn index_scan_with_order_by_and_projection() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (5, 'five')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (10, 'ten')").unwrap();
+
+        let r = execute(&mut db, "SELECT id FROM t WHERE id = 10").unwrap();
+        assert_eq!(r.columns, vec!["id"]);
+        assert_eq!(r.rows, vec![vec![Value::U64(10)]]);
     }
 
 }   
