@@ -686,10 +686,15 @@ mod tests {
         assert_eq!(db.get_row("t", 999).unwrap(), None);
     }
 
-     #[test]
+
+    #[test]
     fn many_rows_survive_root_split() {
+        // Регрессионный тест: при ~195-й вставке корень B-tree расщепляется.
+        // Если новый root не сохранить в каталог — половина строк «исчезает»
+        // (scan идёт по старому корню, правые листья недоступны).
         let (_dir, data, wal) = setup();
         let mut db = Database::open(&data, &wal).unwrap();
+
         let txn = db.begin().unwrap();
         db.create_table(txn, "t", &[]).unwrap();
         db.commit(txn).unwrap();
@@ -701,6 +706,41 @@ mod tests {
         db.commit(txn).unwrap();
 
         let rows = db.scan_rows("t").unwrap();
-        assert_eq!(rows.len(), 1000, "root split lost data — bug is back");
+        assert_eq!(
+            rows.len(),
+            1000,
+            "root split lost data: expected 1000, got {}",
+            rows.len()
+        );
+        // Проверим, что доступны и первая, и последняя строки
+        assert_eq!(rows[0].1, b"row0");
+        assert_eq!(rows[999].1, b"row999");
+    }
+
+    #[test]
+    fn many_updates_survive_root_split() {
+        // Тот же баг, но через UPDATE: update_row тоже открывает BTree заново.
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        for i in 0..300u64 {
+            db.insert_row(txn, "t", format!("v{}", i).as_bytes()).unwrap();
+        }
+        db.commit(txn).unwrap();
+
+        // Обновим все строки — если root теряется, часть данных пропадёт
+        let txn = db.begin().unwrap();
+        for i in 1..=300u64 {
+            assert!(db.update_row(txn, "t", i, format!("u{}", i).as_bytes()).unwrap());
+        }
+        db.commit(txn).unwrap();
+
+        let rows = db.scan_rows("t").unwrap();
+        assert_eq!(rows.len(), 300);
+        for (i, (_, v)) in rows.iter().enumerate() {
+            assert_eq!(v, format!("u{}", i + 1).as_bytes());
+        }
     }
 }
