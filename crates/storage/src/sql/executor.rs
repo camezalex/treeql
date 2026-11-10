@@ -55,7 +55,38 @@ impl QueryResult {
 
 pub fn execute(db: &mut Database, sql: &str) -> Result<QueryResult, SqlError> {
     let stmt = super::parse(sql)?;
-    if let Statement::Explain(inner) = &stmt {
+    if let Statement::Explain { inner, analyze } = &stmt {
+        if *analyze {
+            let start = std::time::Instant::now();
+            let inner_stmt = (**inner).clone();
+            let txn = db.begin()?;
+            let result = execute_in_txn(db, txn, inner_stmt);
+            let elapsed = start.elapsed();
+            match result {
+                Ok(r) => {
+                    db.commit(txn)?;
+                    let mut plan_msg = explain_result(inner, db)?
+                        .message
+                        .unwrap_or_default();
+                    plan_msg = plan_msg.replacen(
+                        "Query plan:",
+                        &format!("Query plan (executed in {:.2} ms):", elapsed.as_secs_f64() * 1000.0),
+                        1,
+                    );
+                    let row_count = r.rows.len();
+                    let suffix = if let Some(msg) = r.message {
+                        format!("\nResult: {}", msg)
+                    } else {
+                        format!("\nResult: {} row(s)", row_count)
+                    };
+                    return Ok(QueryResult::message(format!("{}{}", plan_msg, suffix)));
+                }
+                Err(e) => {
+                    let _ = db.abort(txn);
+                    return Err(e)
+                }
+            }
+        }
         return explain_result(inner, db);
     }
     let txn = db.begin()?;
@@ -278,8 +309,8 @@ fn execute_in_txn(
                 "Deleted {} rows from '{}'", deleted, table
             )))
         }
-        Statement::Explain(inner) => explain_result(&inner, db),
-        Statement::CreateIndex { name, table, column } => {
+                Statement::Explain { inner, analyze: _ } => explain_result(&inner, db),
+        Statement::CreateIndex { name, table, column, unique } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
@@ -329,6 +360,7 @@ fn execute_in_txn(
                 name: name.clone(),
                 column: column.clone(),
                 root: idx_root,
+                unique,
             })?;
 
             Ok(QueryResult::message(format!(
@@ -441,37 +473,75 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
     }
 }
 
-/// Попытаться найти `column = literal` на верхнем уровне WHERE,
-/// для которого есть индекс. Возвращает (имя колонки, значение-литерал).
-fn extract_eq_column_literal(expr: &Expr) -> Option<(String, Literal)> {
-    match expr {
-        Expr::BinaryOp { left, op: BinOp::Eq, right } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Column(c), Expr::Literal(l)) => Some((c.clone(), l.clone())),
-            (Expr::Literal(l), Expr::Column(c)) => Some((c.clone(), l.clone())),
-            _ => None,
-        },
-        _ => None,
-    }
+/// Извлечь из WHERE диапазон (start..end) для колонки с индексом.
+/// Возвращает None, если условие не подходит под индекс (Str/Null/отрицательные,
+/// AND/OR/NotEq, граничные вырожденные случаи).
+struct IndexRange {
+    column: String,
+    start: u64,
+    end: Option<u64>,
+    condition: String,
 }
 
-/// Попробовать выполнить SELECT через индекс.
-///
-/// Возвращает:
-/// - `Some(rows)` — индекс использован; `rows` может быть пустым (ключа нет).
-/// - `None` — индекс не подходит; вызывающий код должен сделать SeqScan.
+fn extract_range_from_where(expr: &Expr) -> Option<IndexRange> {
+    let Expr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+
+    // Приводим к виду (колонка, литерал, оператор)
+    let (col, lit, norm_op) = match (left.as_ref(), right.as_ref()) {
+        (Expr::Column(c), Expr::Literal(l)) => (c.clone(), l.clone(), *op),
+        (Expr::Literal(l), Expr::Column(c)) => {
+            let rev = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::LtEq => BinOp::GtEq,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::GtEq => BinOp::LtEq,
+                BinOp::Eq => BinOp::Eq,
+                _ => return None,   // NotEq / And / Or — не индексируем
+            };
+            (c.clone(), l.clone(), rev)
+        }
+        _ => return None,
+    };
+
+    let n = match lit {
+        Literal::Int(v) if v >= 0 => v as u64,
+        _ => return None,   // отрицательные, Str, Null → SeqScan
+    };
+
+    let (start, end, op_str) = match norm_op {
+        BinOp::Eq   => (n, Some(n), "="),
+        BinOp::Gt => {
+            if n == u64::MAX { return None; }
+            (n + 1, None, ">")
+        }
+        BinOp::GtEq => (n, None, ">="),
+        BinOp::Lt => {
+            if n == 0 { return None; }
+            (0, Some(n - 1), "<")
+        }
+        BinOp::LtEq => (0, Some(n), "<="),
+        _ => return None,
+    };
+
+    Some(IndexRange {
+        column: col.clone(),
+        start,
+        end,
+        condition: format!("{} {} {}", col, op_str, n),
+    })
+}
+
 fn try_index_lookup(
     db: &mut Database,
     meta: &TableMeta,
     where_clause: &Option<Expr>,
 ) -> Result<Option<Vec<(u64, Vec<u8>)>>, SqlError> {
     let Some(expr) = where_clause else { return Ok(None); };
+    let Some(range) = extract_range_from_where(expr) else { return Ok(None); };
 
-    let (col_name, key_lit) = match extract_eq_column_literal(expr) {
-        Some(x) => x,
-        None => return Ok(None),
-    };
-
-    let Some(idx) = meta.indexes.iter().find(|i| i.column == col_name) else {
+    let Some(idx) = meta.indexes.iter().find(|i| i.column == range.column) else {
         return Ok(None);
     };
 
@@ -479,7 +549,7 @@ fn try_index_lookup(
     let col_idx = meta
         .columns
         .iter()
-        .position(|c| c.name == col_name)
+        .position(|c| c.name == range.column)
         .ok_or_else(|| SqlError::Execution(format!(
             "index '{}' refers to unknown column '{}'", idx.name, idx.column
         )))?;
@@ -487,49 +557,32 @@ fn try_index_lookup(
         return Ok(None);
     }
 
-    let key: u64 = match key_lit {
-        Literal::Int(n) if n >= 0 => n as u64,
-        Literal::Int(_) => return Ok(Some(vec![])),   // отрицательное → пусто для U64
-        _ => return Ok(None),                         // Str / Null → fallback
-    };
+    let pairs = db.scan_range_btree(idx.root, range.start, range.end)?;
 
-    let Some(packed) = db.get_from_btree(idx.root, key)? else {
-        return Ok(Some(vec![]));
-    };
-
-    let row_ids: Vec<u64> = packed
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-
-    let mut out = Vec::with_capacity(row_ids.len());
-    for rid in row_ids {
-        if let Some(bytes) = db.get_row(&meta.name, rid)? {
-            out.push((rid, bytes));
+    let mut out = Vec::new();
+    for (_key, packed) in pairs {
+        for chunk in packed.chunks_exact(8) {
+            let rid = u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Some(bytes) = db.get_row(&meta.name, rid)? {
+                out.push((rid, bytes));
+            }
         }
     }
     Ok(Some(out))
 }
 
-/// Для EXPLAIN: возвращает имя индекса, если запрос пойдёт через IndexScan.
 fn find_usable_index<'a>(
     meta: &'a TableMeta,
     where_clause: &Option<Expr>,
 ) -> Option<(&'a IndexMeta, String)> {
     let expr = where_clause.as_ref()?;
-    let (col_name, lit) = extract_eq_column_literal(expr)?;
-    let idx = meta.indexes.iter().find(|i| i.column == col_name)?;
-    // Проверить, что тип колонки U64 и литерал — неотрицательный Int
-    let col_idx = meta.columns.iter().position(|c| c.name == col_name)?;
+    let range = extract_range_from_where(expr)?;
+    let idx = meta.indexes.iter().find(|i| i.column == range.column)?;
+    let col_idx = meta.columns.iter().position(|c| c.name == range.column)?;
     if meta.columns[col_idx].kind != ColumnType::U64 {
         return None;
     }
-    let cond = match &lit {
-        Literal::Int(n) if *n >= 0 => format!("{} = {}", col_name, n),
-        Literal::Int(n) => format!("{} = {} (no match: negative)", col_name, n),
-        _ => return None,
-    };
-    Some((idx, cond))
+    Some((idx, range.condition))
 }
 
 fn compute_aggregate(
@@ -757,7 +810,7 @@ fn build_plan(
 ) -> Result<(), SqlError> {
     let indent = "  ".repeat(depth);
     match stmt {
-        Statement::Explain(_) => {
+        Statement::Explain { .. } => {
             return Err(SqlError::Execution("nested EXPLAIN is not allowed".into()));
         }
         Statement::CreateTable { name, columns } => {
@@ -847,10 +900,10 @@ fn build_plan(
                 out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
             }
         }
-        Statement::CreateIndex { name, table, column } => {
+        Statement::CreateIndex { name, table, column, unique } => {
             out.push(format!(
-                "{}CreateIndex(name=\"{}\", table=\"{}\", column=\"{}\")",
-                indent, name, table, column
+                "{}CreateIndex(name=\"{}\", table=\"{}\", column=\"{}\", unique={})",
+                indent, name, table, column, unique
             ));
         }
         Statement::DropIndex { name } => {
@@ -899,6 +952,7 @@ fn update_index_entry(
     key: u64,
     row_id: u64,
     add: bool,
+    unique: bool,
 ) -> Result<(bool, crate::page::PageId), SqlError> {
     let existing = db.get_from_btree(root, key)?;
     let mut row_ids: Vec<u64> = existing
@@ -912,6 +966,11 @@ fn update_index_entry(
         .unwrap_or_default();
 
     if add {
+        if unique && !row_ids.is_empty() && !row_ids.contains(&row_id) {
+            return Err(SqlError::Execution(format!(
+                "unique constraint violated on index (key = {})", key
+            )));
+        }
         if row_ids.contains(&row_id) {
             return Ok((false, root));
         }
@@ -925,7 +984,7 @@ fn update_index_entry(
             return Ok((false, root));
         }
         if row_ids.len() == before {
-            return Ok((false, root));   // ничего не изменилось
+            return Ok((false, root));
         }
     }
 
@@ -960,7 +1019,7 @@ fn update_indexes_for_row(
             )))?;
         if let Value::U64(v) = row[col_idx] {
             let (root_changed, new_root) =
-                update_index_entry(db, txn, idx.root, v, row_id, add)?;
+                update_index_entry(db, txn, idx.root, v, row_id, add, idx.unique)?;
             if root_changed {
                 idx.root = new_root;
                 changed = true;
@@ -1555,6 +1614,192 @@ mod tests {
         let r = execute(&mut db, "SELECT id FROM t WHERE id = 10").unwrap();
         assert_eq!(r.columns, vec!["id"]);
         assert_eq!(r.rows, vec![vec![Value::U64(10)]]);
+    }
+
+    #[test]
+    fn index_scan_range_greater() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in 1..=10u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT id FROM t WHERE id > 5 ORDER BY id").unwrap();
+        let ids: Vec<u64> = r.rows.iter().map(|row| match row[0] {
+            Value::U64(n) => n, _ => unreachable!(),
+        }).collect();
+        assert_eq!(ids, vec![6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn index_scan_range_between_bounds() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in [1u64, 5, 10, 15, 20] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        // id >= 5 AND-случай пропускаем (AND в этой итерации не индексируется),
+        // поэтому берём два отдельных запроса:
+        let r = execute(&mut db, "SELECT id FROM t WHERE id >= 10 ORDER BY id").unwrap();
+        let ids: Vec<u64> = r.rows.iter().map(|row| match row[0] {
+            Value::U64(n) => n, _ => unreachable!(),
+        }).collect();
+        assert_eq!(ids, vec![10, 15, 20]);
+    }
+
+    #[test]
+    fn index_scan_range_less() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in 1..=10u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT id FROM t WHERE id < 5 ORDER BY id").unwrap();
+        let ids: Vec<u64> = r.rows.iter().map(|row| match row[0] {
+            Value::U64(n) => n, _ => unreachable!(),
+        }).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn index_scan_range_no_match() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in 1..=10u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        let r = execute(&mut db, "SELECT * FROM t WHERE id > 100").unwrap();
+        assert_eq!(r.rows.len(), 0);
+        let r = execute(&mut db, "SELECT * FROM t WHERE id < 0").unwrap();
+        assert_eq!(r.rows.len(), 0);
+    }
+
+    #[test]
+    fn explain_shows_index_scan_for_range() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+
+        let r = execute(&mut db, "EXPLAIN SELECT * FROM t WHERE id > 10").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("IndexScan"));
+        assert!(msg.contains("id > 10"));
+        assert!(!msg.contains("SeqScan"));
+
+        let r = execute(&mut db, "EXPLAIN SELECT * FROM t WHERE id <= 5").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("IndexScan"));
+        assert!(msg.contains("id <= 5"));
+    }
+
+    #[test]
+    fn range_scan_with_large_dataset() {
+        // Нагрузочный: 1000 строк, диапазон [990, 999] должен вернуть 10 строк.
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 0..1000u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap();
+        }
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        let r = execute(&mut db, "SELECT id FROM t WHERE id > 989").unwrap();
+        assert_eq!(r.rows.len(), 10);
+    }
+
+    #[test]
+    fn negative_literal_falls_back_to_scan() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        for n in 1..=5u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        // U64 > -1 → все строки; индекс не нужен (fallback на SeqScan)
+        let r = execute(&mut db, "SELECT id FROM t WHERE id > -1").unwrap();
+        assert_eq!(r.rows.len(), 5);
+    }
+
+    #[test]
+    fn unique_index_rejects_duplicate() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER, name TEXT)").unwrap();
+        execute(&mut db, "CREATE UNIQUE INDEX ux ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 'a')").unwrap();
+        let r = execute(&mut db, "INSERT INTO t VALUES (1, 'b')");
+        assert!(r.is_err());
+        // Первая строка не должна исчезнуть
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn unique_index_allows_distinct() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE UNIQUE INDEX ux ON t (id)").unwrap();
+        for n in [1u64, 2, 3] {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        assert_eq!(execute(&mut db, "SELECT * FROM t").unwrap().rows.len(), 3);
+    }
+
+    #[test]
+    fn non_unique_index_allows_duplicates() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE INDEX idx ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        assert_eq!(execute(&mut db, "SELECT * FROM t").unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn unique_update_rejects_collision() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "CREATE UNIQUE INDEX ux ON t (id)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2)").unwrap();
+        let r = execute(&mut db, "UPDATE t SET id = 1 WHERE id = 2");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn explain_analyze_runs_query() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2)").unwrap();
+        let r = execute(&mut db, "EXPLAIN ANALYZE SELECT * FROM t").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("executed in"));
+        assert!(msg.contains("Result: 2 row(s)"));
+    }
+
+    #[test]
+    fn explain_without_analyze_does_not_run() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        let r = execute(&mut db, "EXPLAIN INSERT INTO t VALUES (1)").unwrap();
+        // Сообщение без "executed in"
+        assert!(!r.message.unwrap().contains("executed in"));
+        // И строка не вставилась
+        assert_eq!(execute(&mut db, "SELECT * FROM t").unwrap().rows.len(), 0);
     }
 
 }   

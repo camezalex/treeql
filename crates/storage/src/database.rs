@@ -70,6 +70,7 @@ pub struct IndexMeta {
     pub name: String,
     pub column: String,
     pub root: PageId,
+    pub unique: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +109,7 @@ impl TableMeta {
             buf.extend_from_slice(&(cb.len() as u16).to_le_bytes());
             buf.extend_from_slice(cb);
             buf.extend_from_slice(&idx.root.to_le_bytes());
+            buf.push(if idx.unique { 1 } else { 0 });
         }
         if buf.len() > 2000 {
             return Err(DatabaseError::MetaTooLarge);
@@ -172,7 +174,12 @@ impl TableMeta {
                     .map_err(|_| DatabaseError::CorruptCatalog(id_key))?;
                 p += cl;
                 let iroot = read_u64(bytes, &mut p);
-                indexes.push(IndexMeta { name: iname, column: cname, root: iroot });
+                if p >= bytes.len() {
+                    return Err(DatabaseError::CorruptCatalog(id_key));
+                }
+                let unique = bytes[p] != 0;
+                p += 1;
+                indexes.push(IndexMeta { name: iname, column: cname, root: iroot, unique });
             }
         }
         Ok(TableMeta { id: id_key, name, root, next_row_id, columns, indexes })
@@ -454,6 +461,18 @@ impl Database {
     ) -> Result<Option<Vec<u8>>, DatabaseError> {
         let tree = BTree::open(root);
         Ok(tree.get(&mut self.pool, key)?)
+    }
+
+    /// Обход B-tree в диапазоне ключей (включительно). Публичная обёртка
+    /// для SQL-слоя — используется для диапазонного IndexScan.
+    pub fn scan_range_btree(
+        &mut self,
+        root: PageId,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<(u64, Vec<u8>)>, DatabaseError> {
+        let tree = BTree::open(root);
+        Ok(tree.scan_range(&mut self.pool, start, end)?)
     }
 
     /// Удалить ключ из B-tree с указанным корнем.
@@ -742,5 +761,22 @@ mod tests {
         for (i, (_, v)) in rows.iter().enumerate() {
             assert_eq!(v, format!("u{}", i + 1).as_bytes());
         }
+    }
+
+    #[test]
+    fn scan_range_btree_works() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        let meta_root = db.create_index_btree(txn).unwrap();
+        for k in [10u64, 20, 30, 40, 50] {
+            db.insert_into_btree(txn, meta_root, k, format!("v{}", k).as_bytes()).unwrap();
+        }
+        db.commit(txn).unwrap();
+
+        let mut db2 = Database::open(&data, &wal).unwrap();
+        let r = db2.scan_range_btree(meta_root, 15, Some(45)).unwrap();
+        let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![20, 30, 40]);
     }
 }

@@ -296,7 +296,62 @@ impl BTree {
         }
         Ok(out)
     }
-        pub fn delete(
+
+    /// Обход листьев в диапазоне [start, end] включительно.
+    /// `end = None` — до конца дерева.
+    pub fn scan_range(
+        &self,
+        pool: &mut BufferPool,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<(u64, Vec<u8>)>, BTreeError> {
+        if let Some(e) = end {
+            if start > e {
+                return Ok(Vec::new());
+            }
+        }
+
+        // 1. Найти стартовый лист: самый левый, где может быть start
+        let mut current = self.root;
+        loop {
+            match read_node(pool, current)? {
+                Node::Leaf { .. } => break,
+                Node::Internal { entries, next } => {
+                    current = match entries.iter().find(|e| start < e.key) {
+                        Some(e) => e.child,
+                        None => next,
+                    };
+                }
+            }
+        }
+
+        // 2. Идти по next, собирая ключи в диапазоне
+        let mut out = Vec::new();
+        loop {
+            match read_node(pool, current)? {
+                Node::Leaf { entries, next } => {
+                    for e in entries {
+                        if e.key < start {
+                            continue;
+                        }
+                        if let Some(hi) = end {
+                            if e.key > hi {
+                                return Ok(out);   // вышли за верхнюю границу
+                            }
+                        }
+                        out.push((e.key, e.value));
+                    }
+                    match next {
+                        Some(n) => current = n,
+                        None => return Ok(out),
+                    }
+                }
+                Node::Internal { .. } => return Err(BTreeError::CorruptNode(current)),
+            }
+        }
+    }
+
+    pub fn delete(
         &mut self,
         pool: &mut BufferPool,
         txn: TxnId,
@@ -550,5 +605,63 @@ mod tests {
             assert_eq!(tree.get(&mut pool, 4).unwrap(), Some(b"v".to_vec()));
             pool.commit_txn(2).unwrap();
         }
+    }
+
+    #[test]
+    fn scan_range_inclusive() {
+        let (_dir, data, wal) = setup();
+        let mut pool = BufferPool::open(&data, &wal, 1024).unwrap();
+        pool.begin_txn(1).unwrap();
+        let mut tree = BTree::create(&mut pool, 1).unwrap();
+        for k in [1u64, 3, 5, 7, 9, 11, 13, 15] {
+            tree.insert(&mut pool, 1, k, format!("v{}", k).as_bytes()).unwrap();
+        }
+        pool.commit_txn(1).unwrap();
+
+        pool.begin_txn(2).unwrap();
+        let r = tree.scan_range(&mut pool, 5, Some(11)).unwrap();
+        let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![5, 7, 9, 11]);
+
+        let r = tree.scan_range(&mut pool, 5, None).unwrap();
+        let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![5, 7, 9, 11, 13, 15]);
+
+        let r = tree.scan_range(&mut pool, 0, Some(3)).unwrap();
+        let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec![1, 3]);
+
+        // Пустой диапазон
+        let r = tree.scan_range(&mut pool, 100, Some(200)).unwrap();
+        assert!(r.is_empty());
+
+        let r = tree.scan_range(&mut pool, 10, Some(5)).unwrap();
+        assert!(r.is_empty());
+
+        pool.commit_txn(2).unwrap();
+    }
+
+    #[test]
+    fn scan_range_across_leaves() {
+        // Проверка, что scan_range пересекает несколько листьев
+        let (_dir, data, wal) = setup();
+        let mut pool = BufferPool::open(&data, &wal, 1024).unwrap();
+        pool.begin_txn(1).unwrap();
+        let mut tree = BTree::create(&mut pool, 1).unwrap();
+        let big = vec![0xAB; 1000];   // большой value → много листьев
+        for k in 0..50u64 {
+            tree.insert(&mut pool, 1, k, &big).unwrap();
+        }
+        pool.commit_txn(1).unwrap();
+
+        pool.begin_txn(2).unwrap();
+        let r = tree.scan_range(&mut pool, 20, Some(30)).unwrap();
+        let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, (20..=30).collect::<Vec<u64>>());
+
+        let r = tree.scan_range(&mut pool, 45, None).unwrap();
+        assert_eq!(r.len(), 5);
+
+        pool.commit_txn(2).unwrap();
     }
 }

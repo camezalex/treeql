@@ -32,8 +32,8 @@ pub enum Statement {
         where_clause: Option<Expr>,
     },
     Delete { table: String, where_clause: Option<Expr> },
-    Explain(Box<Statement>),   
-    CreateIndex { name: String, table: String, column: String },
+    Explain { inner: Box<Statement>, analyze: bool },   
+    CreateIndex { name: String, table: String, column: String, unique: bool },
     DropIndex { name: String },
 }
 
@@ -138,14 +138,33 @@ impl Parser {
         match self.peek() {
             Token::Explain => {
                 self.advance();
+                let analyze = if matches!(self.peek(), Token::Analyze) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
                 let inner = self.parse_statement()?;
-                Ok(Statement::Explain(Box::new(inner)))
+                Ok(Statement::Explain { inner: Box::new(inner), analyze })
             }
             Token::Create => {
                 self.advance();
+                let unique = if matches!(self.peek(), Token::Unique) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
                 match self.advance() {
-                    Token::Table => self.parse_create_table_body(),
-                    Token::Index => self.parse_create_index_body(),
+                    Token::Table => {
+                        if unique {
+                            return Err(SqlError::Parse(
+                                "UNIQUE is only valid for INDEX, not TABLE".into(),
+                            ));
+                        }
+                        self.parse_create_table_body()
+                    }
+                    Token::Index => self.parse_create_index_body(unique),
                     other => Err(SqlError::Parse(format!(
                         "expected TABLE or INDEX after CREATE, got {:?}", other))),
                 }
@@ -197,7 +216,7 @@ impl Parser {
         Ok(Statement::DropTable { name })
     }
 
-    fn parse_create_index_body(&mut self) -> Result<Statement, SqlError> {
+    fn parse_create_index_body(&mut self, unique: bool) -> Result<Statement, SqlError> {
         let name = self.expect_ident()?;
         self.expect(&Token::On)?;
         let table = self.expect_ident()?;
@@ -205,7 +224,7 @@ impl Parser {
         let column = self.expect_ident()?;
         self.expect(&Token::RParen)?;
         self.eat_semicolon();
-        Ok(Statement::CreateIndex { name, table, column })
+        Ok(Statement::CreateIndex { name, table, column, unique })
     }
 
     fn parse_drop_index_body(&mut self) -> Result<Statement, SqlError> {
@@ -582,9 +601,9 @@ mod tests {
     #[test]
     fn parse_explain() {
         let s = parse("EXPLAIN SELECT * FROM users").unwrap();
-        assert!(matches!(s, Statement::Explain(_)));
+        assert!(matches!(s, Statement::Explain { .. }));
         let s = parse("EXPLAIN INSERT INTO t VALUES (1)").unwrap();
-        assert!(matches!(s, Statement::Explain(_)));
+        assert!(matches!(s, Statement::Explain { .. }));
     }
 
     #[test]
@@ -594,6 +613,7 @@ mod tests {
             name: "idx_users_id".into(),
             table: "users".into(),
             column: "id".into(),
+            unique: false,
         });
     }
 
@@ -601,5 +621,33 @@ mod tests {
     fn parse_drop_index() {
         let s = parse("DROP INDEX idx_users_id").unwrap();
         assert_eq!(s, Statement::DropIndex { name: "idx_users_id".into() });
+    }
+
+    #[test]
+    fn parse_create_unique_index() {
+        let s = parse("CREATE UNIQUE INDEX idx ON t (id)").unwrap();
+        match s {
+            Statement::CreateIndex { unique, .. } => assert!(unique),
+            _ => panic!(),
+        }
+        let s = parse("CREATE INDEX idx ON t (id)").unwrap();
+        match s {
+            Statement::CreateIndex { unique, .. } => assert!(!unique),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn parse_explain_analyze() {
+        let s = parse("EXPLAIN ANALYZE SELECT * FROM t").unwrap();
+        match s {
+            Statement::Explain { analyze, .. } => assert!(analyze),
+            _ => panic!(),
+        }
+        let s = parse("EXPLAIN SELECT * FROM t").unwrap();
+        match s {
+            Statement::Explain { analyze, .. } => assert!(!analyze),
+            _ => panic!(),
+        }
     }
 }
