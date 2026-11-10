@@ -5,7 +5,7 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект придерживается [Semantic Versioning](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.3.0] — 2026-11-06
 
 _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`, `BETWEEN`), `UNIQUE`-индексы, индексы по `TEXT`, `EXPLAIN ANALYZE`, исправление форматирования плана._
 
