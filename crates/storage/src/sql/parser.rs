@@ -36,6 +36,9 @@ pub enum Statement {
     CreateIndex { name: String, table: String, column: String, unique: bool },
     DropIndex { name: String },
     Vacuum,
+    Begin,                                      // ← добавить
+    Commit,                                     // ← добавить
+    Rollback,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +190,21 @@ impl Parser {
                 self.advance();
                 self.eat_semicolon();
                 Ok(Statement::Vacuum)
+            }
+            Token::Begin => {
+                self.advance();
+                self.eat_semicolon();
+                Ok(Statement::Begin)
+            }
+            Token::Commit => {
+                self.advance();
+                self.eat_semicolon();
+                Ok(Statement::Commit)
+            }
+            Token::Rollback => {
+                self.advance();
+                self.eat_semicolon();
+                Ok(Statement::Rollback)
             }
             other => Err(SqlError::Parse(format!("expected a statement, got {:?}", other))),
         }
@@ -663,5 +681,13 @@ mod tests {
         assert_eq!(s, Statement::Vacuum);
         let s = parse("VACUUM;").unwrap();
         assert_eq!(s, Statement::Vacuum);
+    }
+
+    #[test]
+    fn parse_begin_commit_rollback() {
+        assert_eq!(parse("BEGIN").unwrap(), Statement::Begin);
+        assert_eq!(parse("BEGIN;").unwrap(), Statement::Begin);
+        assert_eq!(parse("COMMIT").unwrap(), Statement::Commit);
+        assert_eq!(parse("ROLLBACK").unwrap(), Statement::Rollback);
     }
 }

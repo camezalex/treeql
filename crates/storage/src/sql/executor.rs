@@ -55,45 +55,118 @@ impl QueryResult {
 
 pub fn execute(db: &mut Database, sql: &str) -> Result<QueryResult, SqlError> {
     let stmt = super::parse(sql)?;
-    if let Statement::Explain { inner, analyze } = &stmt {
-        if *analyze {
-            let start = std::time::Instant::now();
-            let inner_stmt = (**inner).clone();
-            let txn = db.begin()?;
-            let result = execute_in_txn(db, txn, inner_stmt);
-            let elapsed = start.elapsed();
-            match result {
+    match &stmt {
+        Statement::Begin | Statement::Commit | Statement::Rollback => {
+            Err(SqlError::Execution(
+                "transaction control requires interactive REPL".into(),
+            ))
+        }
+        Statement::Explain { inner, analyze } => {
+            run_explain(db, (**inner).clone(), *analyze)
+        }
+        _ => {
+            let t = db.begin()?;
+            match execute_in_txn(db, t, stmt) {
                 Ok(r) => {
-                    db.commit(txn)?;
-                    let mut plan_msg = explain_result(inner, db)?
-                        .message
-                        .unwrap_or_default();
-                    plan_msg = plan_msg.replacen(
-                        "Query plan:",
-                        &format!("Query plan (executed in {:.2} ms):", elapsed.as_secs_f64() * 1000.0),
-                        1,
-                    );
-                    let row_count = r.rows.len();
-                    let suffix = if let Some(msg) = r.message {
-                        format!("\nResult: {}", msg)
-                    } else {
-                        format!("\nResult: {} row(s)", row_count)
-                    };
-                    return Ok(QueryResult::message(format!("{}{}", plan_msg, suffix)));
+                    db.commit(t)?;
+                    Ok(r)
                 }
                 Err(e) => {
-                    let _ = db.abort(txn);
-                    return Err(e)
+                    let _ = db.abort(t);
+                    Err(e)
                 }
             }
         }
-        return explain_result(inner, db);
     }
+}
+
+/// Выполнить statement с учётом явной транзакции.
+/// - `BEGIN`: открывает txn (ошибка, если уже открыта)
+/// - `COMMIT` / `ROLLBACK`: закрывает активную (ошибка, если нет)
+/// - прочее: использует активную или авто-коммитит
+pub fn execute_parsed(
+    db: &mut Database,
+    stmt: Statement,
+    active_txn: &mut Option<TxnId>,
+) -> Result<QueryResult, SqlError> {
+    match stmt {
+        Statement::Begin => {
+            if active_txn.is_some() {
+                return Err(SqlError::Execution("already in a transaction".into()));
+            }
+            *active_txn = Some(db.begin()?);
+            Ok(QueryResult::message("BEGIN"))
+        }
+        Statement::Commit => {
+            let t = active_txn.take().ok_or_else(|| {
+                SqlError::Execution("no active transaction (use BEGIN first)".into())
+            })?;
+            db.commit(t)?;
+            Ok(QueryResult::message("COMMIT"))
+        }
+        Statement::Rollback => {
+            let t = active_txn.take().ok_or_else(|| {
+                SqlError::Execution("no active transaction (use BEGIN first)".into())
+            })?;
+            db.abort(t)?;
+            Ok(QueryResult::message("ROLLBACK"))
+        }
+        Statement::Explain { inner, analyze } => {
+            if active_txn.is_some() {
+                return Err(SqlError::Execution(
+                    "EXPLAIN not supported inside explicit transaction".into(),
+                ));
+            }
+            run_explain(db, *inner, analyze)
+        }
+        other => {
+            if let Some(t) = *active_txn {
+                execute_in_txn(db, t, other)
+            } else {
+                let t = db.begin()?;
+                match execute_in_txn(db, t, other) {
+                    Ok(r) => {
+                        db.commit(t)?;
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        let _ = db.abort(t);
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_explain(
+    db: &mut Database,
+    inner: Statement,
+    analyze: bool,
+) -> Result<QueryResult, SqlError> {
+    if !analyze {
+        return explain_result(&inner, db);
+    }
+    let start = std::time::Instant::now();
     let txn = db.begin()?;
-    match execute_in_txn(db, txn, stmt) {
+    let result = execute_in_txn(db, txn, inner.clone());
+    let elapsed = start.elapsed();
+    match result {
         Ok(r) => {
             db.commit(txn)?;
-            Ok(r)
+            let mut plan_msg = explain_result(&inner, db)?.message.unwrap_or_default();
+            plan_msg = plan_msg.replacen(
+                "Query plan:",
+                &format!("Query plan (executed in {:.2} ms):", elapsed.as_secs_f64() * 1000.0),
+                1,
+            );
+            let row_count = r.rows.len();
+            let suffix = if let Some(msg) = r.message {
+                format!("\nResult: {}", msg)
+            } else {
+                format!("\nResult: {} row(s)", row_count)
+            };
+            Ok(QueryResult::message(format!("{}{}", plan_msg, suffix)))
         }
         Err(e) => {
             let _ = db.abort(txn);
@@ -313,7 +386,14 @@ fn execute_in_txn(
             let removed = db.vacuum(txn)?;
             Ok(QueryResult::message(format!("VACUUM: {} dead version(s) removed", removed)))
         }
-        Statement::Explain { inner, analyze: _ } => explain_result(&inner, db),
+        Statement::Explain { .. } => Err(SqlError::Execution(
+            "nested EXPLAIN is not allowed".into()
+        )),
+        Statement::Begin | Statement::Commit | Statement::Rollback => {
+            Err(SqlError::Execution(
+                "transaction control must go through execute_parsed".into()
+            ))
+        }
         Statement::CreateIndex { name, table, column, unique } => {
             let meta = db
                 .get_table(&table)?
@@ -907,6 +987,15 @@ fn build_plan(
         }
         Statement::Vacuum => {
             out.push(format!("{}Vacuum()", indent));
+        }
+        Statement::Begin => {
+            out.push(format!("{}Begin()", indent));
+        }
+        Statement::Commit => {
+            out.push(format!("{}Commit()", indent));
+        }
+        Statement::Rollback => {
+            out.push(format!("{}Rollback()", indent));
         }
         Statement::CreateIndex { name, table, column, unique } => {
             out.push(format!(
@@ -1863,6 +1952,73 @@ mod tests {
 
         let r = execute(&mut db, "SELECT * FROM t ORDER BY id").unwrap();
         assert_eq!(r.rows.len(), 3);
+    }
+
+        use super::super::parser::parse;
+
+    #[test]
+    fn explicit_txn_commit_persists() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let mut active: Option<TxnId> = None;
+
+        execute_parsed(&mut db, parse("CREATE TABLE t (id INTEGER)").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("BEGIN").unwrap(), &mut active).unwrap();
+        assert!(active.is_some());
+        execute_parsed(&mut db, parse("INSERT INTO t VALUES (1)").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("COMMIT").unwrap(), &mut active).unwrap();
+        assert!(active.is_none());
+
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn explicit_txn_rollback_discards() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let mut active: Option<TxnId> = None;
+
+        execute_parsed(&mut db, parse("CREATE TABLE t (id INTEGER)").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("BEGIN").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("INSERT INTO t VALUES (1)").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("ROLLBACK").unwrap(), &mut active).unwrap();
+
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 0);
+    }
+
+    #[test]
+    fn begin_twice_errors() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let mut active: Option<TxnId> = None;
+        execute_parsed(&mut db, parse("BEGIN").unwrap(), &mut active).unwrap();
+        let r = execute_parsed(&mut db, parse("BEGIN").unwrap(), &mut active);
+        assert!(r.is_err());
+        execute_parsed(&mut db, parse("ROLLBACK").unwrap(), &mut active).unwrap();
+    }
+
+    #[test]
+    fn commit_without_begin_errors() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let mut active: Option<TxnId> = None;
+        assert!(execute_parsed(&mut db, parse("COMMIT").unwrap(), &mut active).is_err());
+    }
+
+    #[test]
+    fn select_inside_txn_sees_own_changes() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let mut active: Option<TxnId> = None;
+
+        execute_parsed(&mut db, parse("CREATE TABLE t (id INTEGER)").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("BEGIN").unwrap(), &mut active).unwrap();
+        execute_parsed(&mut db, parse("INSERT INTO t VALUES (1)").unwrap(), &mut active).unwrap();
+        let r = execute_parsed(&mut db, parse("SELECT * FROM t").unwrap(), &mut active).unwrap();
+        assert_eq!(r.rows.len(), 1);
+        execute_parsed(&mut db, parse("ROLLBACK").unwrap(), &mut active).unwrap();
     }
 
 }   

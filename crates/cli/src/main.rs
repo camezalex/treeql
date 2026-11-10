@@ -13,7 +13,8 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use treeql_storage::database::Database;
-use treeql_storage::sql::{execute, QueryResult, SqlError};
+use treeql_storage::sql::{execute, execute_parsed, parse, QueryResult, SqlError};
+use treeql_storage::TxnId;
 
 fn main() {
     let mut db_path = PathBuf::from("treeql.db");
@@ -63,7 +64,7 @@ fn main() {
     };
 
     if let Some(sql) = execute_sql {
-        let ok = run_sql(&mut db, &sql);
+        let ok = run_one_shot(&mut db, &sql);
         flush_on_exit(&mut db);
         if !ok {
             std::process::exit(1);
@@ -80,6 +81,7 @@ fn main() {
 fn interactive_loop(db: &mut Database) {
     let stdin = io::stdin();
     let mut buf = String::new();
+    let mut active_txn: Option<TxnId> = None;
     loop {
         if buf.is_empty() {
             print!("treeql> ");
@@ -124,9 +126,13 @@ fn interactive_loop(db: &mut Database) {
             let sql = std::mem::take(&mut buf);
             let sql = sql.trim();
             if !sql.is_empty() {
-                let _ = run_sql(db, sql);
+                let _ = run_in_repl(db, sql, &mut active_txn);
             }
         }
+    }
+    if let Some(t) = active_txn.take() {
+        eprintln!("warning: aborting uncommitted transaction");
+        let _ = db.abort(t);
     }
 }
 
@@ -153,32 +159,34 @@ fn statement_complete(buf: &str) -> bool {
     false
 }
 
-fn run_sql(db: &mut Database, sql: &str) -> bool {
-    let sql = sql.trim().trim_end_matches(';').trim_end_matches(';').trim();
-    if sql.is_empty() {
-        return true;
+fn format_sql_error(e: &SqlError) -> String {
+    match e {
+        SqlError::Lex(m) => format!("SQL error (lexer): {}", m),
+        SqlError::Parse(m) => format!("SQL error (parser): {}", m),
+        SqlError::Execution(m) => format!("SQL error: {}", m),
+        SqlError::Database(e) => format!("database error: {}", e),
     }
+}
+
+fn run_one_shot(db: &mut Database, sql: &str) -> bool {
+    let sql = sql.trim().trim_end_matches(';').trim();
+    if sql.is_empty() { return true; }
     match execute(db, sql) {
-        Ok(result) => {
-            print_result(&result);
-            true
-        }
-        Err(SqlError::Lex(msg)) => {
-            eprintln!("SQL error (lexer): {}", msg);
-            false
-        }
-        Err(SqlError::Parse(msg)) => {
-            eprintln!("SQL error (parser): {}", msg);
-            false
-        }
-        Err(SqlError::Execution(msg)) => {
-            eprintln!("SQL error: {}", msg);
-            false
-        }
-        Err(SqlError::Database(e)) => {
-            eprintln!("database error: {}", e);
-            false
-        }
+        Ok(r) => { print_result(&r); true }
+        Err(e) => { eprintln!("{}", format_sql_error(&e)); false }
+    }
+}
+
+fn run_in_repl(db: &mut Database, sql: &str, active_txn: &mut Option<TxnId>) -> bool {
+    let sql = sql.trim().trim_end_matches(';').trim();
+    if sql.is_empty() { return true; }
+    let stmt = match parse(sql) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("{}", format_sql_error(&e)); return false; }
+    };
+    match execute_parsed(db, stmt, active_txn) {
+        Ok(r) => { print_result(&r); true }
+        Err(e) => { eprintln!("{}", format_sql_error(&e)); false }
     }
 }
 
@@ -302,7 +310,8 @@ fn print_repl_help() {
     println!("  EXPLAIN <stmt>     Показать план выполнения запроса");
     println!("  CREATE INDEX <name> ON <table> (<column>)");
     println!("  DROP INDEX <name>");
-        println!("  VACUUM                              Удалить мёртвые версии (MVCC GC)");
+    println!("  VACUUM                              Удалить мёртвые версии (MVCC GC)");
+    println!("  BEGIN; COMMIT; ROLLBACK;          Явные транзакции");
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ pub use lexer::{tokenize, Token};
 pub use parser::{
     parse, AggFunc, BinOp, ColumnDef, Expr, Literal, OrderBy, SelectItem, Statement,
 };
-pub use executor::{execute, QueryResult, Value};
+pub use executor::{execute, execute_parsed, QueryResult, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SqlError {
