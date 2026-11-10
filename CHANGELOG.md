@@ -7,44 +7,52 @@
 
 ## [Unreleased]
 
+_Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`, `BETWEEN`), `UNIQUE`-индексы, индексы по `TEXT`, `EXPLAIN ANALYZE`, исправление форматирования плана._
+
+## [0.2.0] — 2026-11-06
+
+Индексы: `WHERE col = value` использует B-tree, `EXPLAIN` показывает `IndexScan`.
+
+### Added
+
+**Индексы:**
+- `CREATE INDEX <name> ON <table> (<column>)` — B-tree по INTEGER-колонке (v1: равенство, без UNIQUE)
+- `DROP INDEX <name>`
+- `IndexMeta` в каталоге таблицы: `name`, `column`, `root` (корень B-tree)
+- `.schema <name>` показывает список индексов таблицы
+- **`WHERE column = literal` использует индекс (`IndexScan`), если он есть:**
+  - чтение `row_id` из B-tree индекса, затем строк из таблицы
+  - семантика сохраняется: WHERE-фильтр применяется и после IndexScan (защита от неполного индекса)
+  - fallback на `SeqScan`, если WHERE не `col = literal`, индекса нет, или колонка не INTEGER
+- `INSERT` / `UPDATE` / `DELETE` обновляют **все** индексы таблицы
+- `EXPLAIN` показывает `IndexScan(index="name", condition="col = value")` вместо `Filter + SeqScan`
+
+**API `Database` (для SQL-слоя):**
+- `insert_into_btree`, `bulk_insert_btree`, `get_from_btree`, `delete_from_btree`
+- `create_index_btree`, `add_index_meta`, `replace_table_meta`
+
+**Обратная совместимость:**
+- Старые `treeql.db` (без индексов) читаются корректно
+
+### Changed
+- `Database::insert_into_btree` возвращает **актуальный** root (может отличаться после split)
+- `Database::insert_row` и `update_row` сохраняют новый root B-tree в каталог при split
+- SQL-слой больше не обращается к приватному `pool` — только через публичные методы `Database`
+
 ### Fixed
+
+- **B-tree: тихая потеря данных при split корня** (два места):
+  - `Database::insert_row` / `update_row` не сохраняли новый root — после ~195-й вставки половина строк становилась недоступна для `scan`/`get` **без ошибки**. Регрессионные тесты: `many_rows_survive_root_split` (1000 строк), `many_updates_survive_root_split` (300 строк).
+  - `CREATE INDEX` терял правую половину индекса при split корня — теперь строится через `bulk_insert_btree` за одно открытие B-tree.
 - `.gitignore`: паттерн `*.wal` — файлы WAL любой базы больше не коммитятся
 - CLI: мета-команды принимают хвостовую `;` (`.schema users;`)
 - CLI: пустые statements после `;` игнорируются (`INSERT ...;;` не падает)
 
-### Added
-- `INSERT` / `UPDATE` / `DELETE` обновляют **все** индексы таблицы:
-  - INSERT добавляет `row_id` в список по ключу
-  - DELETE убирает `row_id` (и удаляет ключ, если список пуст)
-  - UPDATE обрабатывает смену значения колонки: убирает из старого ключа, добавляет в новый
-- Публичные методы `Database::get_from_btree` / `delete_from_btree` для SQL-слоя
-
-### Fixed
-- Индексы больше не «отстают» от данных после первой операции записи
-
 ### Known Issues
-- `EXPLAIN`: Sort/Filter/SeqScan печатаются на одном уровне (косметика; будет исправлено при добавлении `IndexScan`)
-- `WHERE` ещё не использует индексы — поиск всегда `SeqScan`
-
-### Added
-- `CREATE INDEX <name> ON <table> (<column>)` — индекс B-tree по INTEGER-колонке (v1: равенство, без UNIQUE)
-- `DROP INDEX <name>`
-- `IndexMeta` в каталоге таблицы; `.schema <name>` показывает индексы
-- Обратная совместимость: старые файлы `treeql.db` (без индексов) читаются корректно
-
-### Added
-- `EXPLAIN <stmt>` — печать плана выполнения запроса без его выполнения
-  - Поддержка SELECT (Project → Sort → Filter → SeqScan, агрегаты), INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE
-  - Проверка существования таблицы до построения плана
-  - Защита от вложенного `EXPLAIN EXPLAIN ...`
-- Многострочный SQL в REPL — ввод продолжается до `;` вне строковых литералов
-- Мета-команда `.schema <name>` для просмотра схемы таблицы
-
-### Fixed
-- `target/` больше не отслеживается Git (правило `/target/` в `.gitignore`); сборка больше не попадает в коммиты
-
-### Added
-- Заготовка для `EXPLAIN` (планировщик запросов)
+- `EXPLAIN`: `Sort` / `Filter` / `SeqScan` печатаются на одном уровне вместо вложенных (косметика; исправление — в v0.3.0)
+- Индексы только для `INTEGER` (U64) и только для `=`
+- Нет MVCC (одна транзакция за раз)
+- WAL не сжимается (нет checkpointing)
 
 ## [0.1.0] — 2026-11-01
 
@@ -66,6 +74,7 @@
 - Парсер: AST для CREATE TABLE, DROP TABLE, INSERT, SELECT, UPDATE, DELETE
 - Исполнитель: WHERE-фильтрация, ORDER BY (ASC/DESC), проекция колонок
 - Агрегаты: COUNT, SUM, AVG, MIN, MAX (без GROUP BY)
+- `EXPLAIN <stmt>` — печать плана выполнения без выполнения
 - Типы: INTEGER (U64), TEXT
 
 **CLI:**
@@ -74,20 +83,22 @@
 - Неинтерактивный режим: `treeql -e "SELECT * FROM users"`
 - Печать результатов ASCII-таблицей
 
-**Тесты:**
-- 80 тестов: unit (page, pager, wal, buffer pool, btree, database, sql) + integration (cli)
-- Покрытие гарантий: durability после commit, потеря незакоммиченных, WAL-recovery, torn write
+**Инфраструктура:**
+- `commit.ps1` — коммит с проверкой тестов и пушем
+- `release.ps1` — сборка и тегирование релиза
+- GitHub Actions CI (`cargo build` + `cargo test`)
 
 ### Известные ограничения
 
-- Нет индексов по колонкам (WHERE — всегда полный scan)
+- Нет индексов по колонкам (WHERE — всегда полный scan) — **закрыто в 0.2.0**
 - Нет MVCC (одна транзакция за раз)
 - WAL не сжимается (нет checkpointing)
 - `DROP TABLE` не освобождает страницы (page-free-list — TODO)
 - NULL хранится как `0`/`""` (нет полной NULL-семантики)
-- Нет GROUP BY, JOIN, UPDATE с выражениями
+- Нет GROUP BY, JOIN
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/ВАШ_ЛОГИН/treeql/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/ВАШ_ЛОГИН/treeql/releases/tag/v0.1.0
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/camezalex/treeql/releases/tag/v0.2.0
+[0.1.0]: https://github.com/camezalex/treeql/releases/tag/v0.1.0
