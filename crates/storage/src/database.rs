@@ -10,6 +10,71 @@ use crate::page::PageId;
 use crate::wal::TxnId;
 use std::path::Path;
 
+// ---------- MVCC: версии строк ----------
+
+const VALUE_MAGIC: u32 = 0x4D56_4331; // "MVC1"
+const VALUE_HEADER: usize = 6;         // magic(4) + num_versions(2)
+const VERSION_HEADER: usize = 20;      // created(8) + deleted(8) + data_len(4)
+
+/// Одна версия строки. `deleted_txn == 0` — версия «жива».
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub created_txn: TxnId,
+    pub deleted_txn: TxnId,
+    pub data: Vec<u8>,
+}
+
+fn encode_value(versions: &[Version]) -> Vec<u8> {
+    let total_data: usize = versions.iter().map(|v| v.data.len()).sum();
+    let mut out = Vec::with_capacity(VALUE_HEADER + versions.len() * VERSION_HEADER + total_data);
+    out.extend_from_slice(&VALUE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&(versions.len() as u16).to_le_bytes());
+    for v in versions {
+        out.extend_from_slice(&v.created_txn.to_le_bytes());
+        out.extend_from_slice(&v.deleted_txn.to_le_bytes());
+        out.extend_from_slice(&(v.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&v.data);
+    }
+    out
+}
+
+/// Разбирает значение в цепочку версий. Если magic не совпал —
+/// это legacy-данные (без версий), оборачиваем в одну версию (created=0, deleted=0).
+fn decode_value(bytes: &[u8]) -> Vec<Version> {
+    if bytes.len() < VALUE_HEADER
+        || u32::from_le_bytes(bytes[0..4].try_into().unwrap()) != VALUE_MAGIC
+    {
+        return vec![Version { created_txn: 0, deleted_txn: 0, data: bytes.to_vec() }];
+    }
+    let num = u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize;
+    let mut pos = VALUE_HEADER;
+    let mut versions = Vec::with_capacity(num);
+    for _ in 0..num {
+        if pos + VERSION_HEADER > bytes.len() { break; }
+        let created = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let deleted = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap()) as usize;
+        pos += VERSION_HEADER;
+        if pos + len > bytes.len() { break; }
+        versions.push(Version {
+            created_txn: created,
+            deleted_txn: deleted,
+            data: bytes[pos..pos + len].to_vec(),
+        });
+        pos += len;
+    }
+    versions
+}
+
+/// Возвращает «текущую» версию из цепочки (пока без snapshot —
+/// просто самую новую, у которой deleted == 0).
+fn current_version(versions: &[Version]) -> Option<&Version> {
+    versions
+        .iter()
+        .filter(|v| v.deleted_txn == 0)
+        .max_by_key(|v| v.created_txn)
+}
+
 pub const SUPERBLOCK_PAGE: PageId = 0;
 pub const SYSTEM_TXN: TxnId = 0;
 const SB_MAGIC: u64 = 0x5355504552424C4B; // "SUPERBLK"
@@ -345,13 +410,20 @@ impl Database {
         let row_id = meta.next_row_id;
         meta.next_row_id += 1;
 
+        let versions = vec![Version {
+            created_txn: txn,
+            deleted_txn: 0,
+            data: data.to_vec(),
+        }];
+        let encoded = encode_value(&versions);
+
         let mut tree = BTree::open(meta.root);
-        tree.insert(&mut self.pool, txn, row_id, data)?;
-        meta.root = tree.root();           // ← КРИТИЧЕСКИЙ ФИКС: сохранить root после возможного split
+        tree.insert(&mut self.pool, txn, row_id, &encoded)?;
+        meta.root = tree.root();
 
         let mut catalog = BTree::open(self.superblock.catalog_root);
         catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
-        self.superblock.catalog_root = catalog.root();  // ← то же самое для каталога (на будущее)
+        self.superblock.catalog_root = catalog.root();
 
         Ok(row_id)
     }
@@ -367,13 +439,34 @@ impl Database {
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let mut tree = BTree::open(meta.root);
-        if tree.get(&mut self.pool, row_id)?.is_none() {
-            return Ok(false);
+        let raw = match tree.get(&mut self.pool, row_id)? {
+            Some(b) => b,
+            None => return Ok(false),
+        };
+        let mut versions = decode_value(&raw);
+
+        // Все «живые» версии помечаем как удалённые текущей транзакцией
+        let mut any_current = false;
+        for v in &mut versions {
+            if v.deleted_txn == 0 {
+                v.deleted_txn = txn;
+                any_current = true;
+            }
         }
-        tree.insert(&mut self.pool, txn, row_id, data)?;
-        let new_root = tree.root();
-        if new_root != meta.root {
-            meta.root = new_root;
+        if !any_current {
+            return Ok(false);   // строка уже удалена
+        }
+
+        versions.push(Version {
+            created_txn: txn,
+            deleted_txn: 0,
+            data: data.to_vec(),
+        });
+        let encoded = encode_value(&versions);
+        tree.insert(&mut self.pool, txn, row_id, &encoded)?;
+
+        if tree.root() != meta.root {
+            meta.root = tree.root();
             let mut catalog = BTree::open(self.superblock.catalog_root);
             catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
             self.superblock.catalog_root = catalog.root();
@@ -390,7 +483,12 @@ impl Database {
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let tree = BTree::open(meta.root);
-        Ok(tree.get(&mut self.pool, row_id)?)
+        let raw = match tree.get(&mut self.pool, row_id)? {
+            Some(b) => b,
+            None => return Ok(None),
+        };
+        let versions = decode_value(&raw);
+        Ok(current_version(&versions).map(|v| v.data.clone()))
     }
 
     pub fn scan_rows(
@@ -401,7 +499,15 @@ impl Database {
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let tree = BTree::open(meta.root);
-        Ok(tree.scan(&mut self.pool)?)
+        let raw = tree.scan(&mut self.pool)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (rid, bytes) in raw {
+            let versions = decode_value(&bytes);
+            if let Some(v) = current_version(&versions) {
+                out.push((rid, v.data.clone()));
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_row(
@@ -410,13 +516,38 @@ impl Database {
         table_name: &str,
         row_id: u64,
     ) -> Result<bool, DatabaseError> {
-        let meta = self
+        let mut meta = self
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let mut tree = BTree::open(meta.root);
-        Ok(tree.delete(&mut self.pool, txn, row_id)?)
+        let raw = match tree.get(&mut self.pool, row_id)? {
+            Some(b) => b,
+            None => return Ok(false),
+        };
+        let mut versions = decode_value(&raw);
+
+        let mut changed = false;
+        for v in &mut versions {
+            if v.deleted_txn == 0 {
+                v.deleted_txn = txn;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        let encoded = encode_value(&versions);
+        tree.insert(&mut self.pool, txn, row_id, &encoded)?;
+        if tree.root() != meta.root {
+            meta.root = tree.root();
+            let mut catalog = BTree::open(self.superblock.catalog_root);
+            catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+            self.superblock.catalog_root = catalog.root();
+        }
+        Ok(true)
     }
-        /// Создать пустой B-tree для индекса (страницы под него).
+
     pub fn create_index_btree(&mut self, txn: TxnId) -> Result<PageId, DatabaseError> {
         let tree = BTree::create(&mut self.pool, txn)?;
         Ok(tree.root())
@@ -778,5 +909,83 @@ mod tests {
         let r = db2.scan_range_btree(meta_root, 15, Some(45)).unwrap();
         let keys: Vec<u64> = r.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, vec![20, 30, 40]);
+    }
+
+    #[test]
+    fn legacy_value_wraps_as_single_version() {
+        // Данные без magic — старый формат. decode_value оборачивает.
+        let legacy = b"hello legacy";
+        let versions = decode_value(legacy);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].created_txn, 0);
+        assert_eq!(versions[0].deleted_txn, 0);
+        assert_eq!(versions[0].data, legacy.to_vec());
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let versions = vec![
+            Version { created_txn: 1, deleted_txn: 2, data: b"A".to_vec() },
+            Version { created_txn: 2, deleted_txn: 0, data: b"B".to_vec() },
+        ];
+        let encoded = encode_value(&versions);
+        let decoded = decode_value(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], versions[0]);
+        assert_eq!(decoded[1], versions[1]);
+    }
+
+    #[test]
+    fn insert_then_update_builds_version_chain() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        let rid = db.insert_row(txn, "t", b"v1").unwrap();
+        db.commit(txn).unwrap();
+
+        let txn = db.begin().unwrap();
+        db.update_row(txn, "t", rid, b"v2").unwrap();
+        db.commit(txn).unwrap();
+
+        // Видим только "v2"
+        assert_eq!(db.get_row("t", rid).unwrap(), Some(b"v2".to_vec()));
+
+        // Внутри — цепочка из двух версий
+        let meta = db.get_table("t").unwrap().unwrap();
+        let tree = BTree::open(meta.root);
+        let raw = tree.get(&mut db.pool, rid).unwrap().unwrap();
+        let versions = decode_value(&raw);
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].data, b"v1");
+        assert_ne!(versions[0].deleted_txn, 0);   // v1 помечена удалённой
+        assert_eq!(versions[1].data, b"v2");
+        assert_eq!(versions[1].deleted_txn, 0);   // v2 жива
+    }
+
+    #[test]
+    fn delete_marks_version_not_removes() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        let rid = db.insert_row(txn, "t", b"data").unwrap();
+        db.commit(txn).unwrap();
+
+        let txn = db.begin().unwrap();
+        db.delete_row(txn, "t", rid).unwrap();
+        db.commit(txn).unwrap();
+
+        // Не видим (deleted != 0)
+        assert_eq!(db.get_row("t", rid).unwrap(), None);
+
+        // Но в B-tree данные остались
+        let meta = db.get_table("t").unwrap().unwrap();
+        let tree = BTree::open(meta.root);
+        let raw = tree.get(&mut db.pool, rid).unwrap().unwrap();
+        let versions = decode_value(&raw);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].data, b"data");
+        assert_ne!(versions[0].deleted_txn, 0);
     }
 }
