@@ -32,6 +32,14 @@ if ($existing) {
     exit 1
 }
 
+# Проверить, что версия в Cargo.toml совпадает с тегом
+$cliVersion = (Select-String -Path "crates\cli\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+if ($cliVersion -ne $Version) {
+    Write-Host "ERROR: Cargo.toml has version '$cliVersion', but releasing '$Version'." -ForegroundColor Red
+    Write-Host "Update crates/cli/Cargo.toml and crates/storage/Cargo.toml to '$Version' first." -ForegroundColor Yellow
+    exit 1
+}
+
 # 1. Сборка
 Write-Host "`n[1/3] Сборка релиза..." -ForegroundColor Cyan
 cargo build --release
