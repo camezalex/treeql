@@ -71,7 +71,7 @@ fn main() {
         return;
     }
 
-    println!("TreeQL 0.1.0 — база: {:?}", db_path);
+    println!("TreeQL {} — база: {:?}", env!("CARGO_PKG_VERSION"), db_path);
     println!("Введите .help для справки, .quit для выхода.");
     interactive_loop(&mut db);
     flush_on_exit(&mut db);
@@ -270,7 +270,7 @@ fn flush_on_exit(db: &mut Database) {
 }
 
 fn print_help() {
-    println!("TreeQL 0.1.0 — учебная СУБД");
+    println!("TreeQL {} — учебная СУБД", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage: treeql [OPTIONS]");
     println!();
