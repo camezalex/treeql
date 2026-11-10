@@ -158,9 +158,9 @@ fn execute_in_txn(
 
             // Источник строк: индекс, если подходит; иначе SeqScan
             let raw: Vec<(u64, Vec<u8>)> =
-                match try_index_lookup(db, &meta, &where_clause)? {
+                match try_index_lookup(db, txn, &meta, &where_clause)? {
                     Some(rows) => rows,
-                    None => db.scan_rows(&table)?,
+                    None => db.scan_rows_at(txn, &table)?,
                 };
             let mut rows: Vec<Vec<Value>> = raw
                 .into_iter()
@@ -287,7 +287,7 @@ fn execute_in_txn(
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
 
-            let raw = db.scan_rows(&table)?;
+            let raw = db.scan_rows_at(txn, &table)?;
             let mut deleted = 0u64;
             for (row_id, bytes) in raw {
                 let row = decode_row(&bytes, &meta.columns)?;
@@ -309,7 +309,7 @@ fn execute_in_txn(
                 "Deleted {} rows from '{}'", deleted, table
             )))
         }
-                Statement::Explain { inner, analyze: _ } => explain_result(&inner, db),
+        Statement::Explain { inner, analyze: _ } => explain_result(&inner, db),
         Statement::CreateIndex { name, table, column, unique } => {
             let meta = db
                 .get_table(&table)?
@@ -535,6 +535,7 @@ fn extract_range_from_where(expr: &Expr) -> Option<IndexRange> {
 
 fn try_index_lookup(
     db: &mut Database,
+    txn: TxnId,
     meta: &TableMeta,
     where_clause: &Option<Expr>,
 ) -> Result<Option<Vec<(u64, Vec<u8>)>>, SqlError> {
@@ -563,7 +564,7 @@ fn try_index_lookup(
     for (_key, packed) in pairs {
         for chunk in packed.chunks_exact(8) {
             let rid = u64::from_le_bytes(chunk.try_into().unwrap());
-            if let Some(bytes) = db.get_row(&meta.name, rid)? {
+            if let Some(bytes) = db.get_row_at(txn, &meta.name, rid)? {
                 out.push((rid, bytes));
             }
         }

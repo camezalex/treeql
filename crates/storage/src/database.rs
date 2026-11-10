@@ -24,6 +24,21 @@ pub struct Version {
     pub data: Vec<u8>,
 }
 
+pub type Snapshot = std::collections::HashSet<TxnId>;
+
+/// Версия видна снапшоту, если создана до/во время снапшота
+/// и не удалена до снапшота.
+fn visible_version<'a>(versions: &'a [Version], snapshot: &Snapshot) -> Option<&'a Version> {
+    versions
+        .iter()
+        .filter(|v| {
+            let created_ok = v.created_txn == 0 || snapshot.contains(&v.created_txn);
+            let not_deleted = v.deleted_txn == 0 || !snapshot.contains(&v.deleted_txn);
+            created_ok && not_deleted
+        })
+        .max_by_key(|v| v.created_txn)
+}
+
 fn encode_value(versions: &[Version]) -> Vec<u8> {
     let total_data: usize = versions.iter().map(|v| v.data.len()).sum();
     let mut out = Vec::with_capacity(VALUE_HEADER + versions.len() * VERSION_HEADER + total_data);
@@ -96,6 +111,8 @@ pub enum DatabaseError {
     TableNotFound(String),
     #[error("table metadata too large")]
     MetaTooLarge,
+    #[error("transaction {0} is not active (no snapshot)")]
+    TxnNotActive(TxnId),
 }
 
 // ---------- Column / TableMeta ----------
@@ -292,6 +309,7 @@ pub struct Database {
     pool: BufferPool,
     superblock: Superblock,
     next_txn_id: u64,
+    active_snapshots: std::collections::HashMap<TxnId, Snapshot>,
 }
 
 impl Database {
@@ -308,23 +326,33 @@ impl Database {
         };
 
         let next_txn_id = pool.max_txn_id() + 1;
-        Ok(Self { pool, superblock, next_txn_id })
+        Ok(Self {
+            pool,
+            superblock,
+            next_txn_id,
+            active_snapshots: std::collections::HashMap::new(),
+        })
     }
 
     pub fn begin(&mut self) -> Result<TxnId, DatabaseError> {
         let id = self.next_txn_id;
         self.next_txn_id += 1;
         self.pool.begin_txn(id)?;
+        let mut snapshot = self.pool.committed_txns().clone();
+        snapshot.insert(id);   // видим свои собственные изменения
+        self.active_snapshots.insert(id, snapshot);
         Ok(id)
     }
 
     pub fn commit(&mut self, txn: TxnId) -> Result<(), DatabaseError> {
         self.pool.commit_txn(txn)?;
+        self.active_snapshots.remove(&txn);
         Ok(())
     }
 
     pub fn abort(&mut self, txn: TxnId) -> Result<(), DatabaseError> {
         self.pool.abort_txn(txn)?;
+        self.active_snapshots.remove(&txn);
         Ok(())
     }
 
@@ -491,6 +519,29 @@ impl Database {
         Ok(current_version(&versions).map(|v| v.data.clone()))
     }
 
+    pub fn get_row_at(
+        &mut self,
+        txn: TxnId,
+        table_name: &str,
+        row_id: u64,
+    ) -> Result<Option<Vec<u8>>, DatabaseError> {
+        let snapshot = self
+            .active_snapshots
+            .get(&txn)
+            .cloned()
+            .ok_or(DatabaseError::TxnNotActive(txn))?;
+        let meta = self
+            .get_table(table_name)?
+            .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
+        let tree = BTree::open(meta.root);
+        let raw = match tree.get(&mut self.pool, row_id)? {
+            Some(b) => b,
+            None => return Ok(None),
+        };
+        let versions = decode_value(&raw);
+        Ok(visible_version(&versions, &snapshot).map(|v| v.data.clone()))
+    }
+
     pub fn scan_rows(
         &mut self,
         table_name: &str,
@@ -504,6 +555,31 @@ impl Database {
         for (rid, bytes) in raw {
             let versions = decode_value(&bytes);
             if let Some(v) = current_version(&versions) {
+                out.push((rid, v.data.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn scan_rows_at(
+        &mut self,
+        txn: TxnId,
+        table_name: &str,
+    ) -> Result<Vec<(u64, Vec<u8>)>, DatabaseError> {
+        let snapshot = self
+            .active_snapshots
+            .get(&txn)
+            .cloned()
+            .ok_or(DatabaseError::TxnNotActive(txn))?;
+        let meta = self
+            .get_table(table_name)?
+            .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
+        let tree = BTree::open(meta.root);
+        let raw = tree.scan(&mut self.pool)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for (rid, bytes) in raw {
+            let versions = decode_value(&bytes);
+            if let Some(v) = visible_version(&versions, &snapshot) {
                 out.push((rid, v.data.clone()));
             }
         }
@@ -987,5 +1063,88 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].data, b"data");
         assert_ne!(versions[0].deleted_txn, 0);
+    }
+
+    #[test]
+    fn visible_version_respects_snapshot() {
+        let versions = vec![
+            Version { created_txn: 0, deleted_txn: 5, data: b"v0".to_vec() },
+            Version { created_txn: 5, deleted_txn: 0, data: b"v5".to_vec() },
+        ];
+
+        let mut snap_before = std::collections::HashSet::new();
+        snap_before.insert(0);
+        snap_before.insert(1);
+        assert_eq!(visible_version(&versions, &snap_before).unwrap().data, b"v0");
+
+        let mut snap_after = std::collections::HashSet::new();
+        snap_after.insert(0);
+        snap_after.insert(5);
+        assert_eq!(visible_version(&versions, &snap_after).unwrap().data, b"v5");
+    }
+
+    #[test]
+    fn snapshot_isolation_between_txns() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+
+        let t1 = db.begin().unwrap();
+        db.create_table(t1, "t", &[]).unwrap();
+        db.insert_row(t1, "t", b"base").unwrap();
+        db.commit(t1).unwrap();
+
+        // Два «параллельных» клиента
+        let t_read = db.begin().unwrap();
+        let t_write = db.begin().unwrap();
+
+        db.update_row(t_write, "t", 1, b"modified").unwrap();
+
+        // Reader видит старое (снимок на begin), writer — своё новое
+        assert_eq!(db.get_row_at(t_read, "t", 1).unwrap(), Some(b"base".to_vec()));
+        assert_eq!(db.get_row_at(t_write, "t", 1).unwrap(), Some(b"modified".to_vec()));
+
+        db.commit(t_write).unwrap();
+
+        // Reader всё ещё видит старое (snapshot фиксирован)
+        assert_eq!(db.get_row_at(t_read, "t", 1).unwrap(), Some(b"base".to_vec()));
+
+        // Новый txn видит новое
+        let t_new = db.begin().unwrap();
+        assert_eq!(db.get_row_at(t_new, "t", 1).unwrap(), Some(b"modified".to_vec()));
+
+        db.commit(t_read).unwrap();
+        db.commit(t_new).unwrap();
+    }
+
+    #[test]
+    fn txn_sees_its_own_uncommitted_writes() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.insert_row(txn, "t", b"draft").unwrap();
+
+        // Своё изменение видно до commit
+        assert_eq!(db.get_row_at(txn, "t", 1).unwrap(), Some(b"draft".to_vec()));
+
+        // А другой txn — не видит
+        let other = db.begin().unwrap();
+        assert_eq!(db.get_row_at(other, "t", 1).unwrap(), None);
+
+        db.commit(txn).unwrap();
+        db.commit(other).unwrap();
+    }
+
+    #[test]
+    fn unknown_txn_errors() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.commit(txn).unwrap();
+
+        let result = db.get_row_at(999, "t", 1);
+        assert!(matches!(result, Err(DatabaseError::TxnNotActive(999))));
     }
 }

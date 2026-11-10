@@ -82,6 +82,10 @@ impl BufferPool {
         self.wal.max_txn_id
     }
 
+    pub fn committed_txns(&self) -> &std::collections::HashSet<TxnId> {
+        &self.wal.committed
+    }
+
     /// Выделить новую страницу. Durable к моменту возврата.
     pub fn allocate_page(&mut self) -> Result<PageId, BufferPoolError> {
         let id = self.pager.allocate_page()?;

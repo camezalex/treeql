@@ -152,8 +152,15 @@ impl Wal {
         self.next_lsn += 1;
         self.max_txn_id = self.max_txn_id.max(rec.txn_id);
         let bytes = encode_record(rec);
-        self.file.seek(SeekFrom::End(0))?;   // ← ДОБАВИТЬ ЭТУ СТРОКУ
+        self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&bytes)?;
+        // Обновляем in-memory состояние — иначе при MVCC snapshot не увидит
+        // транзакции, закоммиченные в этой сессии.
+        match rec.kind {
+            RecordKind::Commit => { self.committed.insert(rec.txn_id); }
+            RecordKind::Abort  => { self.aborted.insert(rec.txn_id); }
+            _ => {}
+        }
         Ok(())
     }
 
