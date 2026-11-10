@@ -113,6 +113,8 @@ pub enum DatabaseError {
     MetaTooLarge,
     #[error("transaction {0} is not active (no snapshot)")]
     TxnNotActive(TxnId),
+    #[error("write-write conflict on {table}.row_id={row_id} (retry the transaction)")]
+    WriteConflict { table: String, row_id: u64 },
 }
 
 // ---------- Column / TableMeta ----------
@@ -473,23 +475,45 @@ impl Database {
         };
         let mut versions = decode_value(&raw);
 
-        // Все «живые» версии помечаем как удалённые текущей транзакцией
-        let mut any_current = false;
-        for v in &mut versions {
-            if v.deleted_txn == 0 {
-                v.deleted_txn = txn;
-                any_current = true;
-            }
-        }
-        if !any_current {
-            return Ok(false);   // строка уже удалена
+        let snapshot = self
+            .active_snapshots
+            .get(&txn)
+            .cloned()
+            .ok_or(DatabaseError::TxnNotActive(txn))?;
+
+        // Найти версию, которую T1 видит
+        let visible_idx = versions
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                let created_ok = v.created_txn == 0 || snapshot.contains(&v.created_txn);
+                let not_deleted = v.deleted_txn == 0 || !snapshot.contains(&v.deleted_txn);
+                created_ok && not_deleted
+            })
+            .max_by_key(|(_, v)| v.created_txn)
+            .map(|(i, _)| i);
+        let Some(visible_idx) = visible_idx else {
+            return Ok(false);
+        };
+
+        // Write-write conflict: версия «убита» кем-то, кого T1 не видит
+        if versions[visible_idx].deleted_txn != 0
+            && !snapshot.contains(&versions[visible_idx].deleted_txn)
+        {
+            return Err(DatabaseError::WriteConflict {
+                table: table_name.into(),
+                row_id,
+            });
         }
 
+        // Пометить ТОЛЬКО видимую версию как удалённую (не все живые!)
+        versions[visible_idx].deleted_txn = txn;
         versions.push(Version {
             created_txn: txn,
             deleted_txn: 0,
             data: data.to_vec(),
         });
+
         let encoded = encode_value(&versions);
         tree.insert(&mut self.pool, txn, row_id, &encoded)?;
 
@@ -667,19 +691,40 @@ impl Database {
         };
         let mut versions = decode_value(&raw);
 
-        let mut changed = false;
-        for v in &mut versions {
-            if v.deleted_txn == 0 {
-                v.deleted_txn = txn;
-                changed = true;
-            }
-        }
-        if !changed {
+        let snapshot = self
+            .active_snapshots
+            .get(&txn)
+            .cloned()
+            .ok_or(DatabaseError::TxnNotActive(txn))?;
+
+        let visible_idx = versions
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                let created_ok = v.created_txn == 0 || snapshot.contains(&v.created_txn);
+                let not_deleted = v.deleted_txn == 0 || !snapshot.contains(&v.deleted_txn);
+                created_ok && not_deleted
+            })
+            .max_by_key(|(_, v)| v.created_txn)
+            .map(|(i, _)| i);
+        let Some(visible_idx) = visible_idx else {
             return Ok(false);
+        };
+
+        if versions[visible_idx].deleted_txn != 0
+            && !snapshot.contains(&versions[visible_idx].deleted_txn)
+        {
+            return Err(DatabaseError::WriteConflict {
+                table: table_name.into(),
+                row_id,
+            });
         }
+
+        versions[visible_idx].deleted_txn = txn;
 
         let encoded = encode_value(&versions);
         tree.insert(&mut self.pool, txn, row_id, &encoded)?;
+
         if tree.root() != meta.root {
             meta.root = tree.root();
             let mut catalog = BTree::open(self.superblock.catalog_root);
@@ -1212,4 +1257,88 @@ mod tests {
         let result = db.get_row_at(999, "t", 1);
         assert!(matches!(result, Err(DatabaseError::TxnNotActive(999))));
     }
+
+    #[test]
+    fn write_write_conflict_on_update() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.insert_row(txn, "t", b"base").unwrap();
+        db.commit(txn).unwrap();
+
+        let t1 = db.begin().unwrap();
+        let t2 = db.begin().unwrap();
+
+        // T2 обновляет и коммитит
+        db.update_row(t2, "t", 1, b"from_t2").unwrap();
+        db.commit(t2).unwrap();
+
+        // T1 пытается обновить ту же строку — должен получить WriteConflict
+        let result = db.update_row(t1, "t", 1, b"from_t1");
+        assert!(
+            matches!(result, Err(DatabaseError::WriteConflict { .. })),
+            "expected WriteConflict, got {:?}", result
+        );
+        db.abort(t1).unwrap();
+
+        // Данные — от T2
+        assert_eq!(db.get_row("t", 1).unwrap(), Some(b"from_t2".to_vec()));
+    }
+
+    #[test]
+    fn write_write_conflict_on_delete() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.insert_row(txn, "t", b"data").unwrap();
+        db.commit(txn).unwrap();
+
+        let t1 = db.begin().unwrap();
+        let t2 = db.begin().unwrap();
+        db.update_row(t2, "t", 1, b"modified").unwrap();
+        db.commit(t2).unwrap();
+
+        let result = db.delete_row(t1, "t", 1);
+        assert!(matches!(result, Err(DatabaseError::WriteConflict { .. })));
+        db.abort(t1).unwrap();
+    }
+
+    #[test]
+    fn no_conflict_sequential() {
+        // Последовательные транзакции не конфликтуют
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.insert_row(txn, "t", b"v0").unwrap();
+        db.commit(txn).unwrap();
+
+        let t1 = db.begin().unwrap();
+        db.update_row(t1, "t", 1, b"v1").unwrap();
+        db.commit(t1).unwrap();
+
+        let t2 = db.begin().unwrap();
+        db.update_row(t2, "t", 1, b"v2").unwrap();
+        db.commit(t2).unwrap();
+
+        assert_eq!(db.get_row("t", 1).unwrap(), Some(b"v2".to_vec()));
+    }
+
+    #[test]
+    fn same_txn_multiple_updates_no_conflict() {
+        // Одна и та же транзакция может обновлять многократно
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(txn, "t", &[]).unwrap();
+        db.insert_row(txn, "t", b"v0").unwrap();
+        db.update_row(txn, "t", 1, b"v1").unwrap();
+        db.update_row(txn, "t", 1, b"v2").unwrap();
+        db.update_row(txn, "t", 1, b"v3").unwrap();
+        db.commit(txn).unwrap();
+        assert_eq!(db.get_row("t", 1).unwrap(), Some(b"v3".to_vec()));
+    }
+
 }
