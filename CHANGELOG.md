@@ -7,7 +7,35 @@
 
 ## [Unreleased]
 
-_Планируется в v0.5.0: явные `BEGIN;`/`COMMIT;` в REPL, диагностика `.versions`, `EXPLAIN` с вложенным деревом._
+_Планируется в v0.6.0: сетевой протокол (TCP-сервер + клиент), удалённое подключение._
+
+## [0.5.0] — 2026-11-10
+
+Явные транзакции в REPL: `BEGIN;`, `COMMIT;`, `ROLLBACK;`.
+
+### Added
+
+- **`BEGIN;` / `COMMIT;` / `ROLLBACK;` в REPL.** Транзакция открывается явно, все последующие SQL-команды выполняются в её контексте, пока не встретится `COMMIT` или `ROLLBACK`. При выходе из REPL незавершённая транзакция автоматически откатывается с предупреждением.
+- `execute_parsed(db, stmt, &mut Option<TxnId>)` — публичный API: выполняет statement в контексте явной транзакции или авто-коммитит.
+- `SqlError::Execution` с понятными сообщениями: `already in a transaction`, `no active transaction (use BEGIN first)`.
+- `EXPLAIN` внутри явной транзакции запрещён (защита от путаницы с snapshot).
+
+### Changed
+
+- `Database` теперь экспортирует `TxnId` через `lib.rs` (для CLI).
+- `Wal::append` (напоминание из 0.4.0): обновляет `committed`/`aborted` — без этого MVCC-snapshot пуст.
+
+### Known Issues
+
+- **Два процесса `treeql.exe` на одном файле не видят изменений друг друга** — каждый держит свой `BufferPool`/`Wal`/`committed`. Snapshot isolation и durability работают **внутри** одного процесса. Сетевое решение — в `v0.6.0`.
+- `EXPLAIN` не работает внутри явной транзакции.
+- `UPDATE` без арифметики в `SET` (`id = id + 1` не поддерживается).
+- `EXPLAIN`: Sort/Filter/SeqScan на одном уровне (косметика).
+- `DROP TABLE` не освобождает страницы (page-free-list — TODO).
+- NULL хранится как `0`/`""`.
+- `GROUP BY`, `JOIN` не поддерживаются.
+- Нет репликации, backup/restore.
+
 
 ## [0.4.0] — 2026-11-10
 
@@ -138,7 +166,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/camezalex/treeql/releases/tag/v0.5.0
 [0.4.0]: https://github.com/camezalex/treeql/releases/tag/v0.4.0
 [0.3.0]: https://github.com/camezalex/treeql/releases/tag/v0.3.0
 [0.2.0]: https://github.com/camezalex/treeql/releases/tag/v0.2.0
