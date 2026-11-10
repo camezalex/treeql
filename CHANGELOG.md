@@ -5,6 +5,40 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект придерживается [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+_Планируется в v0.5.0: явные `BEGIN;`/`COMMIT;` в REPL, диагностика `.versions`, `EXPLAIN` с вложенным деревом._
+
+## [0.4.0] — 2026-11-10
+
+MVCC: параллельные транзакции, snapshot isolation, `VACUUM`, write-write conflict.
+
+### Added
+
+**MVCC (Multi-Version Concurrency Control):**
+- **Формат версий.** Строка хранится как цепочка версий `(created_txn, deleted_txn, data)` с magic-заголовком. `INSERT` создаёт версию, `UPDATE`/`DELETE` помечают старую как удалённую. Обратная совместимость: старые данные (без magic) читаются как одна версия.
+- **Snapshot isolation.** Каждая транзакция получает снимок закоммиченных транзакций на момент `BEGIN`. `get_row_at`/`scan_rows_at` возвращают только версии, видимые этому снимку. Открытая транзакция видит свои изменения до `commit`, но не видит изменений других транзакций, даже если они уже закоммичены.
+- **`VACUUM`** — удаление мёртвых версий, невидимых ни одному активному snapshot'у.
+  Удаляются версии с `deleted_txn < oldest_active_txn`. Если цепочка пуста — `row_id` удаляется из B-tree.
+- **Write-write conflict detection.** `update_row`/`delete_row` возвращают `WriteConflict`, если версия, видимая транзакции, уже была изменена другой транзакцией, закоммиченной после её `BEGIN`. Защита от «потерянного обновления» (lost update).
+- Публичные методы `Database`: `get_row_at`, `scan_rows_at`, `vacuum`.
+
+### Fixed
+
+- **WAL: `append` обновляет `committed`/`aborted`.** Без этого snapshot isolation не видел транзакций, закоммиченных в текущей сессии — все чтения после первой записи возвращали пустые результаты.
+
+### Known Issues
+
+- REPL не поддерживает `BEGIN;`/`COMMIT;` — каждая команда = одна автозакрытая транзакция. Snapshot isolation и write-write conflict проверяются только тестами.
+- `UPDATE` не поддерживает арифметику в `SET` (`id = id + 1` не работает; `id = 5` работает)
+- `EXPLAIN`: Sort/Filter/SeqScan печатаются на одном уровне вместо вложенных (косметика)
+- `DROP TABLE` не освобождает страницы (page-free-list — TODO)
+- NULL хранится как `0`/`""` (нет полной NULL-семантики)
+- `GROUP BY`, `JOIN` не поддерживаются
+- Нет сетевого протокола (только локальный файл)
+- Нет репликации, backup/restore
+
+
 ## [0.3.0] — 2026-11-06
 
 _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`, `BETWEEN`), `UNIQUE`-индексы, индексы по `TEXT`, `EXPLAIN ANALYZE`, исправление форматирования плана._
@@ -104,6 +138,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/camezalex/treeql/releases/tag/v0.4.0
+[0.3.0]: https://github.com/camezalex/treeql/releases/tag/v0.3.0
 [0.2.0]: https://github.com/camezalex/treeql/releases/tag/v0.2.0
 [0.1.0]: https://github.com/camezalex/treeql/releases/tag/v0.1.0
