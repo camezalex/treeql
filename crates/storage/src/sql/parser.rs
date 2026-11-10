@@ -35,6 +35,7 @@ pub enum Statement {
     Explain { inner: Box<Statement>, analyze: bool },   
     CreateIndex { name: String, table: String, column: String, unique: bool },
     DropIndex { name: String },
+    Vacuum,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +183,11 @@ impl Parser {
             Token::Select => self.parse_select(),
             Token::Update => self.parse_update(),
             Token::Delete => self.parse_delete(),
+            Token::Vacuum => {
+                self.advance();
+                self.eat_semicolon();
+                Ok(Statement::Vacuum)
+            }
             other => Err(SqlError::Parse(format!("expected a statement, got {:?}", other))),
         }
     }
@@ -649,5 +655,13 @@ mod tests {
             Statement::Explain { analyze, .. } => assert!(!analyze),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn parse_vacuum() {
+        let s = parse("VACUUM").unwrap();
+        assert_eq!(s, Statement::Vacuum);
+        let s = parse("VACUUM;").unwrap();
+        assert_eq!(s, Statement::Vacuum);
     }
 }

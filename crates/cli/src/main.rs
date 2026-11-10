@@ -302,6 +302,7 @@ fn print_repl_help() {
     println!("  EXPLAIN <stmt>     Показать план выполнения запроса");
     println!("  CREATE INDEX <name> ON <table> (<column>)");
     println!("  DROP INDEX <name>");
+        println!("  VACUUM                              Удалить мёртвые версии (MVCC GC)");
 }
 
 #[cfg(test)]

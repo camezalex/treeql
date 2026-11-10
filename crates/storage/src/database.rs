@@ -586,6 +586,71 @@ impl Database {
         Ok(out)
     }
 
+    /// Удалить «мёртвые» версии — те, что невидимы ни одной активной транзакции.
+    /// Возвращает количество удалённых версий.
+    pub fn vacuum(&mut self, txn: TxnId) -> Result<usize, DatabaseError> {
+        // Самая старая активная транзакция: всё с deleted_txn < неё невидимо всем
+        let oldest_active = self
+            .active_snapshots
+            .keys()
+            .copied()
+            .min()
+            .unwrap_or(u64::MAX);   // нет активных — удаляем всё «мёртвое»
+
+        let committed = self.pool.committed_txns().clone();
+        let mut tables = self.list_tables()?;
+        let mut removed_total = 0;
+
+        for meta in tables.iter_mut() {
+            let mut tree = BTree::open(meta.root);
+            let all_rows = tree.scan(&mut self.pool)?;
+            let mut root_changed = false;
+
+            for (row_id, bytes) in all_rows {
+                let versions = decode_value(&bytes);
+                let before = versions.len();
+
+                let kept: Vec<Version> = versions
+                    .into_iter()
+                    .filter(|v| {
+                        if v.deleted_txn == 0 { return true; }        // жива — оставить
+                        if !committed.contains(&v.deleted_txn) {
+                            return true;                              // не закоммичена — оставить (abort)
+                        }
+                        v.deleted_txn >= oldest_active                // может быть видна кому-то
+                    })
+                    .collect();
+
+                let removed = before - kept.len();
+                if removed == 0 {
+                    continue;
+                }
+                removed_total += removed;
+
+                if kept.is_empty() {
+                    // Вся строка мертва — удалить row_id
+                    tree.delete(&mut self.pool, txn, row_id)?;
+                    root_changed = true;
+                } else {
+                    let encoded = encode_value(&kept);
+                    tree.insert(&mut self.pool, txn, row_id, &encoded)?;
+                    if tree.root() != meta.root {
+                        root_changed = true;
+                    }
+                }
+            }
+
+            if root_changed {
+                meta.root = tree.root();
+                let mut catalog = BTree::open(self.superblock.catalog_root);
+                catalog.insert(&mut self.pool, txn, meta.id, &meta.encode()?)?;
+                self.superblock.catalog_root = catalog.root();
+            }
+        }
+
+        Ok(removed_total)
+    }
+
     pub fn delete_row(
         &mut self,
         txn: TxnId,

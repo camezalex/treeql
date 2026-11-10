@@ -11,6 +11,7 @@ pub enum Token {
     Create, Table, Insert, Into, Values, Select, From, Where,
     Order, By, Asc, Desc, Delete, Drop, Null, Not,
     And, Or, Update, Set, Explain, Index, On, Unique, Analyze,
+    Vacuum,
     // Типы колонок
     Integer, Text,
     // Знаки препинания / операторы
@@ -146,6 +147,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "ON"      => Token::On,
                 "UNIQUE"  => Token::Unique,
                 "ANALYZE" => Token::Analyze,
+                "VACUUM"  => Token::Vacuum,
                 _ => Token::Ident(word.to_string()),
             };
             tokens.push(tok);

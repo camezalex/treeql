@@ -309,6 +309,10 @@ fn execute_in_txn(
                 "Deleted {} rows from '{}'", deleted, table
             )))
         }
+        Statement::Vacuum => {
+            let removed = db.vacuum(txn)?;
+            Ok(QueryResult::message(format!("VACUUM: {} dead version(s) removed", removed)))
+        }
         Statement::Explain { inner, analyze: _ } => explain_result(&inner, db),
         Statement::CreateIndex { name, table, column, unique } => {
             let meta = db
@@ -900,6 +904,9 @@ fn build_plan(
                 }
                 out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
             }
+        }
+        Statement::Vacuum => {
+            out.push(format!("{}Vacuum()", indent));
         }
         Statement::CreateIndex { name, table, column, unique } => {
             out.push(format!(
@@ -1801,6 +1808,61 @@ mod tests {
         assert!(!r.message.unwrap().contains("executed in"));
         // И строка не вставилась
         assert_eq!(execute(&mut db, "SELECT * FROM t").unwrap().rows.len(), 0);
+    }
+
+    #[test]
+    fn vacuum_removes_dead_versions() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1)").unwrap();
+        // 5 последовательных UPDATE — каждый создаёт новую версию
+        for v in [2u64, 3, 4, 5, 6] {
+            execute(&mut db, &format!("UPDATE t SET id = {}", v)).unwrap();
+        }
+        // 5 updates → 6 версий, 5 из них удалены
+        let r = execute(&mut db, "VACUUM").unwrap();
+        let msg = r.message.unwrap();
+        assert!(msg.contains("5 dead"));
+
+        // Данные на месте
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], Value::U64(6));
+    }
+
+    #[test]
+    fn vacuum_removes_deleted_rows() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for n in 1..=5u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        execute(&mut db, "DELETE FROM t WHERE id > 2").unwrap();
+        let r = execute(&mut db, "VACUUM").unwrap();
+        // Три удалённые строки → 3 мёртвые версии
+        let msg = r.message.unwrap();
+        assert!(msg.contains("3 dead"));
+
+        let r = execute(&mut db, "SELECT * FROM t").unwrap();
+        assert_eq!(r.rows.len(), 2);
+    }
+
+    #[test]
+    fn vacuum_keeps_visible_data() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for n in 1..=3u64 {
+            execute(&mut db, &format!("INSERT INTO t VALUES ({})", n)).unwrap();
+        }
+        // Никаких мёртвых версий — нечего удалять
+        let r = execute(&mut db, "VACUUM").unwrap();
+        assert!(r.message.unwrap().contains("0 dead"));
+
+        let r = execute(&mut db, "SELECT * FROM t ORDER BY id").unwrap();
+        assert_eq!(r.rows.len(), 3);
     }
 
 }   
