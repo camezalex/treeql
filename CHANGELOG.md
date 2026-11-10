@@ -9,6 +9,14 @@
 
 _Планируется в v0.6.0: сетевой протокол (TCP-сервер + клиент), удалённое подключение._
 
+### Added (в работе, v0.6.0)
+- **Сетевой протокол, этап C1.** Сервер `treeqld` (TCP listener) и JSON-протокол:
+  запросы `sql`, `begin`, `commit`, `rollback`, `tables`, `schema`, `quit`;
+  ответы `ok`, `tables`, `schema`, `error`, `bye`. Каждое соединение имеет
+  свою транзакцию (`active_txn`). При разрыве соединения транзакция откатывается.
+- Новые крейты: `treeql-protocol` (типы `Request`/`Response`/`Value`),
+  `treeql-server` (бинарь `treeqld`).
+
 ## [0.5.0] — 2026-11-10
 
 Явные транзакции в REPL: `BEGIN;`, `COMMIT;`, `ROLLBACK;`.
