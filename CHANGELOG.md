@@ -10,6 +10,13 @@
 _Планируется в v0.6.0: сетевой протокол (TCP-сервер + клиент), удалённое подключение._
 
 ### Added (в работе, v0.6.0)
+- **Сетевой протокол, этап C3.** Интеграционные тесты `treeql-server`:
+  - `two_clients_share_committed_data` — данные, закоммиченные одним клиентом, видны другому
+  - `snapshot_isolation_across_clients` — открытая транзакция не видит изменений, закоммиченных параллельно
+  - `write_write_conflict_across_clients` — параллельное обновление одной строки → `WriteConflict`
+  - `rollback_on_client_disconnect` — отключение клиента откатывает незавершённую транзакцию
+  - `tables_and_schema_via_protocol` — `.tables` / `.schema` работают через TCP
+- `handle_client` и `dispatch` вынесены в `treeql-server/src/lib.rs` — тестируются как библиотека
 - **Сетевой протокол, этап C2.** CLI `treeql --connect <addr:port>` — удалённое подключение к `treeqld`. REPL и `-e` работают через TCP. `BEGIN`/`COMMIT`/`ROLLBACK` работают между клиентами: один клиент коммитит — другой видит после новой транзакции (snapshot isolation между процессами). Мета-команды `.tables`/`.schema` — через сервер.
 - `-e` поддерживает **несколько** statements через `;` (в обоих режимах).
 - **Сетевой протокол, этап C1.** Сервер `treeqld` (TCP listener) и JSON-протокол:
@@ -18,6 +25,11 @@ _Планируется в v0.6.0: сетевой протокол (TCP-серв
   свою транзакцию (`active_txn`). При разрыве соединения транзакция откатывается.
 - Новые крейты: `treeql-protocol` (типы `Request`/`Response`/`Value`),
   `treeql-server` (бинарь `treeqld`).
+
+### Fixed
+- **`executor.rs`: ветки `Update` и `Delete` использовали `scan_rows` вместо `scan_rows_at`.**
+  При параллельных транзакциях это давало «Updated 0 rows» вместо `WriteConflict` —
+  `current_version` возвращал чужую версию, `WHERE` не совпадал, конфликт не детектился.
 
 ## [0.5.0] — 2026-11-10
 

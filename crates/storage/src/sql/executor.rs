@@ -302,6 +302,7 @@ fn execute_in_txn(
             Ok(QueryResult::select(headers, projected))
         }
         Statement::Update { table, assignments, where_clause } => {
+            eprintln!("DEBUG exec Update: table={} txn={} where={:?}", table, txn, where_clause);
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
@@ -317,7 +318,7 @@ fn execute_in_txn(
                 set_indices.push(idx);
             }
 
-            let raw = db.scan_rows(&table)?;
+            let raw = db.scan_rows_at(txn, &table)?;
             let mut updated = 0u64;
 
             for (row_id, bytes) in raw {
@@ -340,6 +341,7 @@ fn execute_in_txn(
                 let mut meta_mut = meta.clone();
                 let ch1 = update_indexes_for_row(db, txn, &mut meta_mut, row_id, &row, false)?;
                 let new_bytes = encode_row(&new_row, &meta.columns)?;
+                eprintln!("DEBUG exec Update: calling db.update_row txn={} row_id={}", txn, row_id);
                 if db.update_row(txn, &table, row_id, &new_bytes)? {
                     let ch2 = update_indexes_for_row(db, txn, &mut meta_mut, row_id, &new_row, true)?;
                     if ch1 || ch2 {
@@ -361,6 +363,7 @@ fn execute_in_txn(
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
 
             let raw = db.scan_rows_at(txn, &table)?;
+            eprintln!("DEBUG exec Update: scan returned {} rows (txn={})", raw.len(), txn);
             let mut deleted = 0u64;
             for (row_id, bytes) in raw {
                 let row = decode_row(&bytes, &meta.columns)?;
@@ -368,6 +371,7 @@ fn execute_in_txn(
                     None => true,
                     Some(w) => value_truthy(&eval_expr(w, &row, &meta.columns)?)?,
                 };
+                eprintln!("DEBUG exec Update: row_id={} matches={}", row_id, matches);
                 if matches {
                     let mut meta_mut = meta.clone();
                     if update_indexes_for_row(db, txn, &mut meta_mut, row_id, &row, false)? {
@@ -418,7 +422,7 @@ fn execute_in_txn(
             // Собрать пары (column_value → [row_id, ...])
             let mut pairs: std::collections::BTreeMap<u64, Vec<u64>> =
                 std::collections::BTreeMap::new();
-            let raw = db.scan_rows(&table)?;
+            let raw = db.scan_rows_at(txn, &table)?;
             for (row_id, bytes) in raw {
                 let row = decode_row(&bytes, &meta.columns)?;
                 if let Value::U64(v) = &row[col_idx] {

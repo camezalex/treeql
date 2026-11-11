@@ -247,6 +247,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "tempfile",
  "treeql-protocol",
  "treeql-storage",
 ]

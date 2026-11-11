@@ -343,6 +343,7 @@ impl Database {
         let mut snapshot = self.pool.committed_txns().clone();
         snapshot.insert(id);   // видим свои собственные изменения
         self.active_snapshots.insert(id, snapshot);
+        eprintln!("DEBUG begin: id={} snapshot={:?}", id, self.active_snapshots.get(&id));
         Ok(id)
     }
 
@@ -480,6 +481,12 @@ impl Database {
             .get(&txn)
             .cloned()
             .ok_or(DatabaseError::TxnNotActive(txn))?;
+        
+        eprintln!(
+            "DEBUG update_row: txn={} row_id={} snapshot={:?} versions={:?}",
+            txn, row_id, snapshot,
+            versions.iter().map(|v| (v.created_txn, v.deleted_txn, v.data.len())).collect::<Vec<_>>()
+        );
 
         // Найти версию, которую T1 видит
         let visible_idx = versions
@@ -495,6 +502,8 @@ impl Database {
         let Some(visible_idx) = visible_idx else {
             return Ok(false);
         };
+
+        eprintln!("DEBUG update_row: visible_idx={:?}", visible_idx);
 
         // Write-write conflict: версия «убита» кем-то, кого T1 не видит
         if versions[visible_idx].deleted_txn != 0
@@ -595,18 +604,30 @@ impl Database {
             .get(&txn)
             .cloned()
             .ok_or(DatabaseError::TxnNotActive(txn))?;
+        eprintln!("DEBUG scan_rows_at: txn={} snapshot={:?}", txn, snapshot);
+
         let meta = self
             .get_table(table_name)?
             .ok_or_else(|| DatabaseError::TableNotFound(table_name.into()))?;
         let tree = BTree::open(meta.root);
         let raw = tree.scan(&mut self.pool)?;
+        eprintln!("DEBUG scan_rows_at: tree.scan returned {} raw rows", raw.len());
+
         let mut out = Vec::with_capacity(raw.len());
         for (rid, bytes) in raw {
             let versions = decode_value(&bytes);
-            if let Some(v) = visible_version(&versions, &snapshot) {
+            let vis = visible_version(&versions, &snapshot);
+            eprintln!(
+                "DEBUG scan_rows_at: rid={} versions={:?} visible={}",
+                rid,
+                versions.iter().map(|v| (v.created_txn, v.deleted_txn)).collect::<Vec<_>>(),
+                vis.is_some()
+            );
+            if let Some(v) = vis {
                 out.push((rid, v.data.clone()));
             }
         }
+        eprintln!("DEBUG scan_rows_at: returning {} visible rows", out.len());
         Ok(out)
     }
 

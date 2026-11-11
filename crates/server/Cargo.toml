@@ -3,6 +3,10 @@ name = "treeql-server"
 version = "0.5.0"
 edition = "2021"
 
+[lib]
+name = "treeql_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "treeqld"
 path = "src/main.rs"
@@ -13,3 +17,6 @@ treeql-protocol = { path = "../protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
