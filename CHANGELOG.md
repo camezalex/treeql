@@ -7,29 +7,53 @@
 
 ## [Unreleased]
 
-_Планируется в v0.6.0: сетевой протокол (TCP-сервер + клиент), удалённое подключение._
+_Планируется в v0.7.0: индексы по `TEXT`, `GROUP BY`, `JOIN`, TLS и аутентификация в протоколе._
 
-### Added (в работе, v0.6.0)
-- **Сетевой протокол, этап C3.** Интеграционные тесты `treeql-server`:
-  - `two_clients_share_committed_data` — данные, закоммиченные одним клиентом, видны другому
-  - `snapshot_isolation_across_clients` — открытая транзакция не видит изменений, закоммиченных параллельно
-  - `write_write_conflict_across_clients` — параллельное обновление одной строки → `WriteConflict`
-  - `rollback_on_client_disconnect` — отключение клиента откатывает незавершённую транзакцию
-  - `tables_and_schema_via_protocol` — `.tables` / `.schema` работают через TCP
-- `handle_client` и `dispatch` вынесены в `treeql-server/src/lib.rs` — тестируются как библиотека
-- **Сетевой протокол, этап C2.** CLI `treeql --connect <addr:port>` — удалённое подключение к `treeqld`. REPL и `-e` работают через TCP. `BEGIN`/`COMMIT`/`ROLLBACK` работают между клиентами: один клиент коммитит — другой видит после новой транзакции (snapshot isolation между процессами). Мета-команды `.tables`/`.schema` — через сервер.
-- `-e` поддерживает **несколько** statements через `;` (в обоих режимах).
-- **Сетевой протокол, этап C1.** Сервер `treeqld` (TCP listener) и JSON-протокол:
-  запросы `sql`, `begin`, `commit`, `rollback`, `tables`, `schema`, `quit`;
-  ответы `ok`, `tables`, `schema`, `error`, `bye`. Каждое соединение имеет
-  свою транзакцию (`active_txn`). При разрыве соединения транзакция откатывается.
-- Новые крейты: `treeql-protocol` (типы `Request`/`Response`/`Value`),
-  `treeql-server` (бинарь `treeqld`).
+## [0.6.0] — 2026-11-11
+
+Клиент-серверная СУБД: сервер `treeqld`, JSON-протокол, удалённые клиенты, MVCC между ними.
+
+### Added
+
+**Сетевой протокол:**
+- **Сервер `treeqld`** — TCP-listener на `127.0.0.1:5433` (настраивается через `--bind`). Держит `Arc<Mutex<Database>>`, обслуживает клиентов в потоках.
+- **JSON-протокол построчно**: `sql`, `begin`, `commit`, `rollback`, `tables`, `schema`, `quit` — запросы; `ok`, `tables`, `schema`, `error`, `bye` — ответы.
+- **Клиент `treeql --connect <addr:port>`** — удалённое подключение. REPL и `-e` работают через TCP. Локальный режим (`--db`) сохранён.
+- **MVCC между клиентами**: snapshot isolation и write-write conflict работают при нескольких одновременных клиентах через один сервер.
+- **Graceful shutdown** сервера (Ctrl+C): non-blocking accept + флаг `shutdown`; при shutdown — `db.flush()`, данные сохраняются.
+- **Обработка разрывов**: при RST (Ctrl+C у клиента) `read_line` возвращает ошибку, цикл завершается, активная транзакция клиента **откатывается**.
+- **Логирование** в stderr: `connect`, `quit`, `disconnect`, `disconnect (unclean)`, `aborted uncommitted txn`, `error`.
+
+**Новые крейты:**
+- `treeql-protocol` — типы `Request` / `Response` / `Value` (serde). Сериализация в JSON.
+- `treeql-server` — бинарь `treeqld` + библиотека `treeql_server` (`handle_client`, `dispatch`, `run_sql`).
+
+**Интеграционные тесты `treeql-server`:**
+- `two_clients_share_committed_data` — данные, закоммиченные одним клиентом, видны другому
+- `snapshot_isolation_across_clients` — открытая транзакция не видит параллельных коммитов
+- `write_write_conflict_across_clients` — параллельный UPDATE одной строки → `WriteConflict`
+- `rollback_on_client_disconnect` — разрыв клиента откатывает незавершённую транзакцию
+- `tables_and_schema_via_protocol` — `.tables` / `.schema` через TCP
 
 ### Fixed
-- **`executor.rs`: ветки `Update` и `Delete` использовали `scan_rows` вместо `scan_rows_at`.**
-  При параллельных транзакциях это давало «Updated 0 rows» вместо `WriteConflict` —
-  `current_version` возвращал чужую версию, `WHERE` не совпадал, конфликт не детектился.
+
+- **`executor.rs`: `Update` и `Delete` использовали `scan_rows` вместо `scan_rows_at`.** При параллельных транзакциях `WHERE` не совпадал (видна чужая версия), конфликт не детектился — молча «0 rows». Теперь `Update`/`Delete` читают через snapshot.
+- **`release.ps1`**: проверка версии в `Cargo.toml` перед релизом (защита от `v0.5.0`, собранного из `0.4.0`).
+- **`treeqld`**: принятые сокеты явно переводятся в blocking (Windows наследует non-blocking от listener → `os error 10035`).
+
+### Known Issues
+
+- Нет TLS, нет аутентификации — любой, кто подключился, имеет полный доступ. Только для localhost / доверенной сети.
+- `Arc<Mutex<Database>>` сериализует запросы — не параллельная СУБД, но snapshot isolation работает (разные клиенты в разных транзакциях).
+- Нет idle-timeout, нет лимита на размер запроса.
+- `UPDATE` без арифметики в `SET` (`id = id + 1` не поддерживается).
+- `EXPLAIN` внутри явной транзакции запрещён.
+- `EXPLAIN`: Sort/Filter/SeqScan на одном уровне (косметика).
+- `DROP TABLE` не освобождает страницы (page-free-list — TODO).
+- NULL хранится как `0`/`""`.
+- `GROUP BY`, `JOIN` не поддерживаются.
+- Нет репликации, backup/restore.
+
 
 ## [0.5.0] — 2026-11-10
 
@@ -188,7 +212,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/camezalex/treeql/releases/tag/v0.6.0
 [0.5.0]: https://github.com/camezalex/treeql/releases/tag/v0.5.0
 [0.4.0]: https://github.com/camezalex/treeql/releases/tag/v0.4.0
 [0.3.0]: https://github.com/camezalex/treeql/releases/tag/v0.3.0
