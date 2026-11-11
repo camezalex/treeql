@@ -167,13 +167,50 @@ fn interactive_loop(db: &mut Database) {
     }
 }
 
-fn run_one_shot_remote(backend: &mut RemoteBackend, sql: &str) -> bool {
-    let sql = sql.trim().trim_end_matches(';').trim();
-    if sql.is_empty() { return true; }
-    match backend.run_sql(sql) {
-        Ok(r) => { print_result(&r); true }
-        Err(e) => { eprintln!("SQL error: {}", e); false }
+/// Разбить текст на отдельные statements по `;` вне строковых литералов.
+fn split_statements(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_string = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if in_string && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                current.push_str("''");
+                i += 2;
+                continue;
+            }
+            in_string = !in_string;
+            current.push('\'');
+            i += 1;
+        } else if b == b';' && !in_string {
+            let t = current.trim().to_string();
+            if !t.is_empty() { out.push(t); }
+            current.clear();
+            i += 1;
+        } else {
+            current.push(b as char);
+            i += 1;
+        }
     }
+    let t = current.trim().to_string();
+    if !t.is_empty() { out.push(t); }
+    out
+}
+
+fn run_one_shot_remote(backend: &mut RemoteBackend, sql: &str) -> bool {
+    for stmt in split_statements(sql) {
+        match backend.run_sql(&stmt) {
+            Ok(r) => print_result(&r),
+            Err(e) => {
+                eprintln!("SQL error: {}", e);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn interactive_loop_remote(backend: &mut RemoteBackend) {
@@ -296,12 +333,16 @@ fn format_sql_error(e: &SqlError) -> String {
 }
 
 fn run_one_shot(db: &mut Database, sql: &str) -> bool {
-    let sql = sql.trim().trim_end_matches(';').trim();
-    if sql.is_empty() { return true; }
-    match execute(db, sql) {
-        Ok(r) => { print_result(&r); true }
-        Err(e) => { eprintln!("{}", format_sql_error(&e)); false }
+    for stmt in split_statements(sql) {
+        match execute(db, &stmt) {
+            Ok(r) => print_result(&r),
+            Err(e) => {
+                eprintln!("{}", format_sql_error(&e));
+                return false;
+            }
+        }
     }
+    true
 }
 
 fn run_in_repl(db: &mut Database, sql: &str, active_txn: &mut Option<TxnId>) -> bool {
@@ -411,6 +452,7 @@ fn print_help() {
     println!();
     println!("Options:");
     println!("  --db <path>        Путь к файлу базы (default: treeql.db)");
+    println!("  --connect <addr:port>  Подключиться к treeqld (удалённый режим)");
     println!("  -e, --execute <SQL> Выполнить SQL и выйти");
     println!("  -h, --help         Эта справка");
     println!();
@@ -419,7 +461,6 @@ fn print_help() {
     println!("  .tables            Список таблиц");
     println!("  .schema <name>     Схема таблицы");
     println!("  .quit / .exit      Выход");
-    println!("  --connect <addr:port>  Подключиться к treeqld (удалённый режим)");
 }
 
 fn print_repl_help() {
