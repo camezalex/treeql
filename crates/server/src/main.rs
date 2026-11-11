@@ -2,7 +2,9 @@
 
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use treeql_server::handle_client;
 use treeql_storage::database::Database;
 
@@ -49,24 +51,58 @@ fn main() -> anyhow::Result<()> {
     let db = Arc::new(Mutex::new(db));
 
     let listener = TcpListener::bind(&bind)?;
+    listener.set_nonblocking(true)?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_handler = shutdown.clone();
+    ctrlc::set_handler(move || {
+        eprintln!("\n[treeqld] shutdown requested (Ctrl+C)");
+        shutdown_handler.store(true, Ordering::SeqCst);
+    })?;
+
     println!("treeqld {} listening on {}", env!("CARGO_PKG_VERSION"), bind);
     println!("db: {:?}", db_path);
+    println!("Ctrl+C to stop");
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
+    let mut active_clients = 0u64;
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if let Err(e) = stream.set_nonblocking(false) {
+                    eprintln!("[treeqld] failed to set blocking mode: {}", e);
+                    continue;
+                }
+                active_clients += 1;
+                eprintln!("[treeqld] client connected: {} (active: {})", peer, active_clients);
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let result = handle_client(stream, db);
+                    if let Err(e) = result {
+                        eprintln!("[treeqld] client error: {}", e);
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(e) => {
-                eprintln!("accept error: {}", e);
-                continue;
+                eprintln!("[treeqld] accept error: {}", e);
             }
-        };
-        let db = db.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle_client(stream, db) {
-                eprintln!("client error: {}", e);
-            }
-        });
+        }
     }
 
+    println!("[treeqld] shutting down, flushing database...");
+    {
+        let mut db = db.lock().unwrap();
+        if let Err(e) = db.flush() {
+            eprintln!("[treeqld] flush error on shutdown: {}", e);
+        }
+    }
+    println!("[treeqld] stopped");
     Ok(())
 }

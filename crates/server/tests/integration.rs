@@ -184,9 +184,6 @@ fn write_write_conflict_across_clients() {
     c2.sql("UPDATE t SET id = 100 WHERE id = 1");
     assert!(is_ok(&c2.commit()));
 
-    let interim = ok_rows(c1.sql("SELECT * FROM t"));
-    eprintln!("DEBUG: c1 sees after c2's commit: {:?}", interim);
-
     // c1 пытается обновить ту же строку — конфликт
     let err = expect_error(c1.sql("UPDATE t SET id = 200 WHERE id = 1"));
     assert!(

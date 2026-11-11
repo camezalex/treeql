@@ -13,18 +13,30 @@ pub fn handle_client(
     stream: TcpStream,
     db: Arc<Mutex<Database>>,
 ) -> anyhow::Result<()> {
+    let peer = stream.peer_addr().ok();
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let mut active_txn: Option<TxnId> = None;
 
-    for line in reader.lines() {
-        let line = line?;
+    for line_result in reader.lines() {
+        let line = match line_result {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(p) = peer {
+                    eprintln!("[treeqld] client disconnected (unclean) {}: {}", p, e);
+                }
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
+                if let Some(p) = peer {
+                    eprintln!("[treeqld] bad request from {}: {}", p, e);
+                }
                 let resp = Response::error(format!("bad request: {}", e));
                 writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
                 continue;
@@ -34,12 +46,22 @@ pub fn handle_client(
         let resp = dispatch(&mut db.lock().unwrap(), req, &mut active_txn);
         writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
         if is_quit {
+            if let Some(p) = peer {
+                eprintln!("[treeqld] client quit: {}", p);
+            }
             break;
         }
     }
 
     if let Some(t) = active_txn {
         let _ = db.lock().unwrap().abort(t);
+        if let Some(p) = peer {
+            eprintln!("[treeqld] aborted uncommitted txn for {}", p);
+        }
+    }
+
+    if let Some(p) = peer {
+        eprintln!("[treeqld] client disconnected: {}", p);
     }
 
     Ok(())
