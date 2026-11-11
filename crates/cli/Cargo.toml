@@ -9,3 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 treeql-storage = { path = "../storage" }
+treeql-protocol = { path = "../protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }

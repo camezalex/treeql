@@ -15,10 +15,13 @@ use std::path::PathBuf;
 use treeql_storage::database::Database;
 use treeql_storage::sql::{execute, execute_parsed, parse, QueryResult, SqlError};
 use treeql_storage::TxnId;
+mod remote;
+use remote::RemoteBackend;
 
 fn main() {
     let mut db_path = PathBuf::from("treeql.db");
     let mut execute_sql: Option<String> = None;
+    let mut connect_addr: Option<String> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -40,6 +43,14 @@ fn main() {
                 }
                 execute_sql = Some(args[i].clone());
             }
+            "--connect" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --connect requires addr:port");
+                    std::process::exit(1);
+                }
+                connect_addr = Some(args[i].clone());
+            }
             "-h" | "--help" => {
                 print_help();
                 return;
@@ -53,8 +64,30 @@ fn main() {
         i += 1;
     }
 
-    let wal_path = db_path.with_extension("wal");
+    if let Some(addr) = connect_addr {
+        // --- Remote mode ---
+        let mut backend = match RemoteBackend::connect(&addr) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: cannot connect to {}: {}", addr, e);
+                std::process::exit(1);
+            }
+        };
+        if let Some(sql) = execute_sql {
+            let ok = run_one_shot_remote(&mut backend, &sql);
+            backend.quit();
+            if !ok { std::process::exit(1); }
+            return;
+        }
+        println!("TreeQL {} — подключено к {}", env!("CARGO_PKG_VERSION"), addr);
+        println!("Введите .help для справки, .quit для выхода.");
+        interactive_loop_remote(&mut backend);
+        backend.quit();
+        return;
+    }
 
+    // --- Local mode (как было) ---
+    let wal_path = db_path.with_extension("wal");
     let mut db = match Database::open(&db_path, &wal_path) {
         Ok(d) => d,
         Err(e) => {
@@ -66,9 +99,7 @@ fn main() {
     if let Some(sql) = execute_sql {
         let ok = run_one_shot(&mut db, &sql);
         flush_on_exit(&mut db);
-        if !ok {
-            std::process::exit(1);
-        }
+        if !ok { std::process::exit(1); }
         return;
     }
 
@@ -133,6 +164,102 @@ fn interactive_loop(db: &mut Database) {
     if let Some(t) = active_txn.take() {
         eprintln!("warning: aborting uncommitted transaction");
         let _ = db.abort(t);
+    }
+}
+
+fn run_one_shot_remote(backend: &mut RemoteBackend, sql: &str) -> bool {
+    let sql = sql.trim().trim_end_matches(';').trim();
+    if sql.is_empty() { return true; }
+    match backend.run_sql(sql) {
+        Ok(r) => { print_result(&r); true }
+        Err(e) => { eprintln!("SQL error: {}", e); false }
+    }
+}
+
+fn interactive_loop_remote(backend: &mut RemoteBackend) {
+    let stdin = io::stdin();
+    let mut buf = String::new();
+    loop {
+        if buf.is_empty() {
+            print!("treeql> ");
+        } else {
+            print!("    ...> ");
+        }
+        if io::stdout().flush().is_err() { break; }
+
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+
+        if buf.is_empty() {
+            let trimmed = line.trim().trim_end_matches(';').trim();
+            if trimmed.is_empty() { continue; }
+            match trimmed {
+                ".quit" | ".exit" => break,
+                ".help" => { print_repl_help(); continue; }
+                ".tables" => {
+                    match backend.list_tables() {
+                        Ok(t) => println!("{}", remote::format_tables(&t)),
+                        Err(e) => eprintln!("error: {}", e),
+                    }
+                    continue;
+                }
+                _ if trimmed.starts_with(".schema ") => {
+                    let name = trimmed[".schema ".len()..].trim();
+                    match backend.get_schema(name) {
+                        Ok(s) => print!("{}", remote::format_schema(&s)),
+                        Err(e) => eprintln!("error: {}", e),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        buf.push_str(&line);
+        if statement_complete(&buf) {
+            let sql = std::mem::take(&mut buf);
+            let sql = sql.trim();
+            if sql.is_empty() { continue; }
+            // Обработка BEGIN/COMMIT/ROLLBACK
+            let upper = sql.trim_end_matches(';').trim().to_ascii_uppercase();
+            match upper.as_str() {
+                "BEGIN" => {
+                    match backend.begin() {
+                        Ok(()) => println!("BEGIN"),
+                        Err(e) => eprintln!("SQL error: {}", e),
+                    }
+                    continue;
+                }
+                "COMMIT" => {
+                    match backend.commit() {
+                        Ok(()) => println!("COMMIT"),
+                        Err(e) => eprintln!("SQL error: {}", e),
+                    }
+                    continue;
+                }
+                "ROLLBACK" => {
+                    match backend.rollback() {
+                        Ok(()) => println!("ROLLBACK"),
+                        Err(e) => eprintln!("SQL error: {}", e),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            match backend.run_sql(sql) {
+                Ok(r) => print_result(&r),
+                Err(e) => eprintln!("SQL error: {}", e),
+            }
+        }
+    }
+
+    if backend.in_txn {
+        eprintln!("warning: aborting uncommitted transaction");
+        let _ = backend.rollback();
     }
 }
 
@@ -292,6 +419,7 @@ fn print_help() {
     println!("  .tables            Список таблиц");
     println!("  .schema <name>     Схема таблицы");
     println!("  .quit / .exit      Выход");
+    println!("  --connect <addr:port>  Подключиться к treeqld (удалённый режим)");
 }
 
 fn print_repl_help() {

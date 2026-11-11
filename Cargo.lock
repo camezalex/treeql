@@ -225,6 +225,9 @@ dependencies = [
 name = "treeql-cli"
 version = "0.5.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "treeql-protocol",
  "treeql-storage",
 ]
 
