@@ -20,3 +20,7 @@ Thumbs.db
 
 # Env
 .env
+
+# Локальные секреты и артефакты
+users.txt
+*.exe
