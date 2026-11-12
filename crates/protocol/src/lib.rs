@@ -18,6 +18,7 @@ pub enum Request {
     Tables,
     Schema { name: String },
     Quit,
+    Auth { user: String, password: String },
 }
 
 /// Ответ сервера клиенту.
@@ -39,6 +40,7 @@ pub enum Response {
         error: String,
     },
     Bye,
+    AuthOk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

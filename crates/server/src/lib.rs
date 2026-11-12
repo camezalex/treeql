@@ -8,15 +8,49 @@ use treeql_protocol::{ColumnInfo, IndexInfo, Request, Response, SchemaInfo, Tabl
 use treeql_storage::database::Database;
 use treeql_storage::sql::{execute_parsed, parse};
 use treeql_storage::TxnId;
+use std::collections::HashMap;
+
+
+/// Хранилище пользователей: имя → bcrypt-хеш.
+/// `None` — auth отключён (для локальной разработки).
+#[derive(Clone)]
+pub struct AuthStore(pub Option<Arc<HashMap<String, String>>>);
+
+impl AuthStore {
+    pub fn disabled() -> Self {
+        Self(None)
+    }
+
+    pub fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        Self(Some(Arc::new(pairs.into_iter().collect())))
+    }
+
+    pub fn required(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn verify(&self, user: &str, password: &str) -> bool {
+        match &self.0 {
+            None => true,   // auth отключён — пускаем всех
+            Some(map) => match map.get(user) {
+                Some(hash) => bcrypt::verify(password, hash).unwrap_or(false),
+                None => false,
+            },
+        }
+    }
+}
 
 pub fn handle_client(
     stream: TcpStream,
     db: Arc<Mutex<Database>>,
+    auth: AuthStore,
 ) -> anyhow::Result<()> {
     let peer = stream.peer_addr().ok();
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let mut active_txn: Option<TxnId> = None;
+    let mut authenticated = !auth.required();   // если auth выключен — уже «аутентифицирован»
+    let mut auth_attempts = 0u32;
 
     for line_result in reader.lines() {
         let line = match line_result {
@@ -31,6 +65,8 @@ pub fn handle_client(
         if line.trim().is_empty() {
             continue;
         }
+
+        // Разбор запроса — до auth проверяем только Auth
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -42,6 +78,41 @@ pub fn handle_client(
                 continue;
             }
         };
+
+        // Аутентификация (первый пакет)
+        if !authenticated {
+            match req {
+                Request::Auth { user, password } => {
+                    auth_attempts += 1;
+                    if auth.verify(&user, &password) {
+                        authenticated = true;
+                        if let Some(p) = peer {
+                            eprintln!("[treeqld] authenticated: {} from {}", user, p);
+                        }
+                        let resp = Response::AuthOk;
+                        writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+                    } else {
+                        if let Some(p) = peer {
+                            eprintln!("[treeqld] auth failed for user '{}' from {} (attempt {})",
+                                      user, p, auth_attempts);
+                        }
+                        let resp = Response::error("authentication failed");
+                        writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+                        if auth_attempts >= 3 {
+                            break;   // защита от перебора
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    let resp = Response::error("not authenticated (send auth first)");
+                    writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+                    continue;
+                }
+            }
+        }
+
+        // Обычная обработка (после auth)
         let is_quit = matches!(req, Request::Quit);
         let resp = dispatch(&mut db.lock().unwrap(), req, &mut active_txn);
         writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
@@ -121,6 +192,7 @@ pub fn dispatch(
             Ok(None) => Response::error(format!("table '{}' not found", name)),
             Err(e) => Response::error(e.to_string()),
         },
+        Request::Auth { .. } => Response::error("already authenticated"),
         Request::Quit => Response::Bye,
     }
 }

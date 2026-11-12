@@ -18,6 +18,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 ctrlc = "3"
+bcrypt = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+bcrypt = { workspace = true }
