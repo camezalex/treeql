@@ -199,19 +199,71 @@ fn execute_in_txn(
             }
         }
 
-        Statement::Insert { table, columns: _, values } => {
+        Statement::Insert { table, columns, values } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
 
-            let vals: Vec<Value> = values
+            // Оценить все values (в INSERT нет доступа к строке — литералы/арифметика)
+            let raw_vals: Vec<Value> = values
                 .iter()
                 .map(|e| eval_expr(e, &[], &[]))
                 .collect::<Result<_, _>>()?;
 
+            // Построить полную строку в порядке схемы
+            let vals: Vec<Value> = match &columns {
+                None => {
+                    // Без списка колонок — values 1:1 к схеме (как раньше)
+                    if raw_vals.len() != meta.columns.len() {
+                        return Err(SqlError::Execution(format!(
+                            "expected {} values, got {}", meta.columns.len(), raw_vals.len()
+                        )));
+                    }
+                    raw_vals
+                }
+                Some(cols) => {
+                    if cols.len() != raw_vals.len() {
+                        return Err(SqlError::Execution(format!(
+                            "column list has {} entries but {} values given",
+                            cols.len(), raw_vals.len()
+                        )));
+                    }
+                    // Проверить на дубликаты в списке
+                    let mut seen = std::collections::HashSet::new();
+                    for c in cols {
+                        if !seen.insert(c.clone()) {
+                            return Err(SqlError::Execution(format!(
+                                "column '{}' specified more than once", c
+                            )));
+                        }
+                    }
+                    // Определить позиции в схеме
+                    let mut positions: Vec<Option<usize>> = vec![None; meta.columns.len()];
+                    for (i, c) in cols.iter().enumerate() {
+                        let pos = meta.columns.iter().position(|col| &col.name == c)
+                            .ok_or_else(|| SqlError::Execution(format!(
+                                "unknown column '{}'", c)))?;
+                        positions[pos] = Some(i);
+                    }
+                    // Собрать строку: где значения нет — NULL (или ошибка, если не auto)
+                    let mut out: Vec<Value> = Vec::with_capacity(meta.columns.len());
+                    for maybe_idx in positions.iter() {
+                        match maybe_idx {
+                            Some(i) => out.push(raw_vals[*i].clone()),
+                            None => {
+                                // В E2b.3 здесь будет генерация id для AUTO_INCREMENT.
+                                // Пока — заполняем NULL, но только если тип U64 или Text.
+                                // NULL в encode_row превращается в 0 для U64 и "" для Text.
+                                out.push(Value::Null);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+
             let bytes = encode_row(&vals, &meta.columns)?;
             let row_id = db.insert_row(txn, &table, &bytes)?;
-            // Обновить индексы
             let mut meta = meta;
             if update_indexes_for_row(db, txn, &mut meta, row_id, &vals, true)? {
                 db.replace_table_meta(txn, &meta)?;
@@ -2670,4 +2722,74 @@ mod tests {
         assert_eq!(r.rows[1], vec![Value::Text("b".into()), Value::U64(20)]);
     }
 
+    // ---------- E2b.2: INSERT (cols) ----------
+
+    #[test]
+    fn insert_with_column_list() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t (b) VALUES ('hello')").unwrap();
+        let r = execute(&mut db, "SELECT a, b FROM t").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        // a не указан — NULL → 0
+        assert_eq!(r.rows[0], vec![Value::U64(0), Value::Text("hello".into())]);
+    }
+
+    #[test]
+    fn insert_with_columns_reordered() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t (b, a) VALUES ('x', 42)").unwrap();
+        let r = execute(&mut db, "SELECT a, b FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(42), Value::Text("x".into())]);
+    }
+
+    #[test]
+    fn insert_with_columns_full() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t (a, b) VALUES (1, 'q')").unwrap();
+        let r = execute(&mut db, "SELECT a, b FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::Text("q".into())]);
+    }
+
+    #[test]
+    fn insert_with_unknown_column_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER)").unwrap();
+        let r = execute(&mut db, "INSERT INTO t (zzz) VALUES (1)");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn insert_with_duplicate_column_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        let r = execute(&mut db, "INSERT INTO t (a, a) VALUES (1, 2)");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn insert_with_columns_value_count_mismatch() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        let r = execute(&mut db, "INSERT INTO t (a, b) VALUES (1)");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn insert_without_column_list_still_works() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (7, 'z')").unwrap();
+        let r = execute(&mut db, "SELECT a, b FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(7), Value::Text("z".into())]);
+    }
 }   
