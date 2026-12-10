@@ -141,11 +141,21 @@ impl ColumnType {
 pub struct Column {
     pub name: String,
     pub kind: ColumnType,
+    pub auto_increment: bool,                          // ← NEW
 }
 
 impl Column {
     pub fn new(name: impl Into<String>, kind: ColumnType) -> Self {
-        Self { name: name.into(), kind }
+        Self { name: name.into(), kind, auto_increment: false }
+    }
+
+    /// Явный конструктор для AUTOINCREMENT (используется SQL-слоем).
+    pub fn new_with_auto(
+        name: impl Into<String>,
+        kind: ColumnType,
+        auto_increment: bool,
+    ) -> Self {
+        Self { name: name.into(), kind, auto_increment }
     }
 }
 
@@ -195,6 +205,18 @@ impl TableMeta {
             buf.extend_from_slice(&idx.root.to_le_bytes());
             buf.push(if idx.unique { 1 } else { 0 });
         }
+        // NEW: битовая секция auto_increment-флагов (по 1 биту на колонку).
+        // Пишется только в новом формате; старые .db-файлы её не содержат.
+        if !self.columns.is_empty() {
+            let nbytes = (self.columns.len() + 7) / 8;
+            let mut bits = vec![0u8; nbytes];
+            for (i, c) in self.columns.iter().enumerate() {
+                if c.auto_increment {
+                    bits[i / 8] |= 1 << (i % 8);
+                }
+            }
+            buf.extend_from_slice(&bits);
+        }        
         if buf.len() > 2000 {
             return Err(DatabaseError::MetaTooLarge);
         }
@@ -230,7 +252,7 @@ impl TableMeta {
             let kind = ColumnType::from_u8(bytes[p])
                 .ok_or(DatabaseError::CorruptCatalog(id_key))?;
             p += 1;
-            columns.push(Column { name: cn, kind });
+            columns.push(Column::new(cn, kind));
         }
         // Индексы — опционально (обратная совместимость)
         let mut indexes = Vec::new();
@@ -264,6 +286,17 @@ impl TableMeta {
                 let unique = bytes[p] != 0;
                 p += 1;
                 indexes.push(IndexMeta { name: iname, column: cname, root: iroot, unique });
+            }
+        }
+        if ncols > 0 {
+            let expected = (ncols + 7) / 8;
+            if bytes.len() >= p + expected && bytes.len() - p == expected {
+                for i in 0..ncols {
+                    let byte = bytes[p + i / 8];
+                    columns[i].auto_increment = (byte >> (i % 8)) & 1 == 1;
+                }
+                p += expected;
+                let _ = p; // используется — предупреждение не появится
             }
         }
         Ok(TableMeta { id: id_key, name, root, next_row_id, columns, indexes })
@@ -1343,6 +1376,72 @@ mod tests {
         db.update_row(txn, "t", 1, b"v3").unwrap();
         db.commit(txn).unwrap();
         assert_eq!(db.get_row("t", 1).unwrap(), Some(b"v3".to_vec()));
+    }
+
+    #[test]
+    fn column_auto_increment_roundtrip() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(
+            txn,
+            "users",
+            &[
+                Column::new_with_auto("id", ColumnType::U64, true),
+                Column::new("name", ColumnType::Text),
+            ],
+        )
+        .unwrap();
+        db.commit(txn).unwrap();
+
+        let t = db.get_table("users").unwrap().unwrap();
+        assert!(t.columns[0].auto_increment);
+        assert!(!t.columns[1].auto_increment);
+    }
+
+    #[test]
+    fn auto_increment_persists_across_reopen() {
+        let (_dir, data, wal) = setup();
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            let txn = db.begin().unwrap();
+            db.create_table(
+                txn,
+                "t",
+                &[Column::new_with_auto("id", ColumnType::U64, true)],
+            )
+            .unwrap();
+            db.commit(txn).unwrap();
+            db.flush().unwrap();
+        }
+        let mut db = Database::open(&data, &wal).unwrap();
+        let t = db.get_table("t").unwrap().unwrap();
+        assert!(t.columns[0].auto_increment);
+    }
+
+    #[test]
+    fn legacy_table_meta_decodes_without_auto_section() {
+        // Эмулируем СТАРЫЙ формат: encode без auto-секции, обрезав хвост.
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let txn = db.begin().unwrap();
+        db.create_table(
+            txn,
+            "old",
+            &[Column::new("a", ColumnType::U64), Column::new("b", ColumnType::Text)],
+        )
+        .unwrap();
+        db.commit(txn).unwrap();
+        let meta = db.get_table("old").unwrap().unwrap();
+
+        let full = meta.encode().unwrap();
+        // Старый формат = без (ncols+7)/8 байт в конце
+        let trim = (meta.columns.len() + 7) / 8;
+        let legacy = &full[..full.len() - trim];
+        let decoded = TableMeta::decode(meta.id, legacy).unwrap();
+        assert_eq!(decoded.columns.len(), 2);
+        assert!(!decoded.columns[0].auto_increment);
+        assert!(!decoded.columns[1].auto_increment);
     }
 
 }

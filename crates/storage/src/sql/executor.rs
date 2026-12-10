@@ -185,7 +185,7 @@ fn execute_in_txn(
         Statement::CreateTable { name, columns } => {
             let cols: Vec<Column> = columns
                 .into_iter()
-                .map(|c| Column::new(c.name, c.kind))
+                .map(|c| Column::new_with_auto(c.name, c.kind, c.auto_increment))
                 .collect();
             db.create_table(txn, &name, &cols)?;
             Ok(QueryResult::message(format!("Table '{}' created", name)))
