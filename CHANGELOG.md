@@ -7,7 +7,40 @@
 
 ## [Unreleased]
 
-_Планируется в v0.7.0: индексы по `TEXT`, `GROUP BY`, `JOIN`, TLS и аутентификация в протоколе._
+_Планируется в v0.9.0: HTTP/REST API (backend для сайта), JOIN (INNER/LEFT)._
+
+## [0.8.0] — 2026-12-10
+
+SQL-расширение «сайтовый минимум»: пагинация, INSERT (cols), AUTO_INCREMENT.
+
+### Added
+
+- **LIMIT / OFFSET** — пагинация: `SELECT * FROM t ORDER BY id LIMIT 10 OFFSET 20`.
+  Любой порядок (`LIMIT n OFFSET m` или `OFFSET m LIMIT n`). Работает и с GROUP BY.
+- **INSERT со списком колонок**: `INSERT INTO t (col1, col2) VALUES (v1, v2)`.
+  Порядок колонок не важен. Валидация: неизвестные колонки, дубли, несоответствие
+  числа values и колонок — ошибки.
+- **AUTO_INCREMENT** (синоним `AUTOINCREMENT`): `CREATE TABLE t (id INTEGER AUTOINCREMENT, ...)`.
+  При `INSERT` без явного id — генерируется `max(existing) + 1`.
+  Если id задан явно (или `NULL`/не указан в column list) — работает как ожидается.
+  Только на `INTEGER`, не более одной auto-колонки на таблицу.
+- `Column.auto_increment` в схеме хранится обратно-совместимо (старые `.db`-файлы
+  декодируются без потерь, флаг = `false`).
+
+### Changed
+
+- `Statement::Insert` теперь содержит `columns: Option<Vec<String>>`.
+- `ColumnDef` теперь содержит `auto_increment: bool`.
+- `Column::new(name, kind)` — как раньше (`auto_increment: false`).
+  Для auto — `Column::new_with_auto(name, kind, true)`.
+
+### Known Issues
+
+- JOIN (INNER/LEFT) не поддерживается → v0.9.0.
+- HTTP/REST API отсутствует → v0.9.0.
+- `ORDER BY` принимает только имя колонки или алиас (не выражение).
+- `.schema` не показывает `AUTOINCREMENT` (флаг в схеме есть, вывод — косметика).
+- `AUTO_INCREMENT` — через `max+1` (O(N) scan). Для 10k+ строк — узкое место.
 
 ## [0.7.0] — 2026-12-10
 
@@ -231,7 +264,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/camezalex/treeql/releases/tag/v0.8.0
 [0.6.0]: https://github.com/camezalex/treeql/releases/tag/v0.6.0
 [0.5.0]: https://github.com/camezalex/treeql/releases/tag/v0.5.0
 [0.4.0]: https://github.com/camezalex/treeql/releases/tag/v0.4.0
