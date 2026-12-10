@@ -9,6 +9,25 @@
 
 _Планируется в v0.7.0: индексы по `TEXT`, `GROUP BY`, `JOIN`, TLS и аутентификация в протоколе._
 
+## [0.7.0] — 2026-12-10
+
+SQL-расширение: арифметика, алиасы, GROUP BY/HAVING, LIMIT/OFFSET.
+
+### Added
+- Арифметика в SELECT и UPDATE: `+ - * /`, унарный минус
+- Алиасы колонок и агрегатов: `SELECT price * qty AS total`
+- ORDER BY по алиасу: `ORDER BY total DESC`
+- GROUP BY (BTreeMap, стабильный порядок)
+- HAVING: фильтр по группам и агрегатам
+- LIMIT/OFFSET: пагинация
+- EXPLAIN показывает `AS` для алиасов, `Project([expr AS name])`
+
+### Known Issues
+- JOIN не поддерживается (→ v0.8.0)
+- ORDER BY принимает только имя колонки или алиас (не выражение)
+- AUTO_INCREMENT не поддерживается (→ v0.9.0)
+- HTTP/REST API отсутствует (→ v0.9.0)
+
 ## [0.6.0] — 2026-11-11
 
 Клиент-серверная СУБД: сервер `treeqld`, JSON-протокол, удалённые клиенты, MVCC между ними.
