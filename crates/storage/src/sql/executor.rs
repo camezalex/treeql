@@ -252,13 +252,8 @@ fn execute_in_txn(
 
             // ---------- Ветка агрегатов ----------
             if has_aggregates {
-                if having.is_some() {
-                    return Err(SqlError::Execution(
-                        "HAVING is not yet supported (will be added in E1.2c)".into(),
-                    ));
-                }
                 return execute_aggregate_query(
-                    columns, group_by, order_by, rows, &meta.columns,
+                    columns, group_by, having, order_by, rows, &meta.columns,
                 );
             }
             // ---------- Ветка обычного SELECT ----------
@@ -574,6 +569,7 @@ fn resolve_order_by_target(
 fn execute_aggregate_query(
     columns: Vec<SelectItem>,
     group_by: Vec<String>,
+    having: Option<Expr>,                              // ← NEW
     order_by: Option<OrderBy>,
     rows: Vec<Vec<Value>>,
     columns_meta: &[Column],
@@ -593,6 +589,23 @@ fn execute_aggregate_query(
                 "ORDER BY with aggregates requires GROUP BY".into(),
             ));
         }
+
+        // HAVING без GROUP BY: одна «группа» = все строки.
+        // Если HAVING ложно — результат пустой (0 строк).
+        if let Some(h) = &having {
+            if !eval_having(h, &rows, columns_meta)? {
+                let mut headers = Vec::with_capacity(columns.len());
+                for item in &columns {
+                    if let SelectItem::Aggregate { func, arg, alias } = item {
+                        let (default_h, _) =
+                            compute_aggregate(*func, arg.as_deref(), &[], columns_meta)?;
+                        headers.push(alias.clone().unwrap_or(default_h));
+                    }
+                }
+                return Ok(QueryResult::select(headers, vec![]));
+            }
+        }
+
         let mut headers = Vec::with_capacity(columns.len());
         let mut result_row = Vec::with_capacity(columns.len());
         for item in &columns {
@@ -605,6 +618,83 @@ fn execute_aggregate_query(
         }
         return Ok(QueryResult::select(headers, vec![result_row]));
     }
+
+    /// Вычислить HAVING-выражение для одной группы.
+/// Агрегаты считаются по `group_rows`, колонки берутся из первой строки группы
+/// (все строки группы имеют одинаковые значения GROUP BY-колонок).
+fn eval_having(
+    having: &Expr,
+    group_rows: &[Vec<Value>],
+    columns_meta: &[Column],
+) -> Result<bool, SqlError> {
+    let v = eval_having_value(having, group_rows, columns_meta)?;
+    value_truthy(&v)
+}
+
+fn eval_having_value(
+    expr: &Expr,
+    group_rows: &[Vec<Value>],
+    columns_meta: &[Column],
+) -> Result<Value, SqlError> {
+    match expr {
+        Expr::Literal(Literal::Int(n)) => {
+            if *n < 0 { Ok(Value::I64(*n)) } else { Ok(Value::U64(*n as u64)) }
+        }
+        Expr::Literal(Literal::Str(s)) => Ok(Value::Text(s.clone())),
+        Expr::Literal(Literal::Null) => Ok(Value::Null),
+        Expr::Column(name) => {
+            let idx = columns_meta
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?;
+            let first = group_rows.first().ok_or_else(|| {
+                SqlError::Execution("empty group in HAVING".into())
+            })?;
+            Ok(first[idx].clone())
+        }
+        Expr::Aggregate { func, arg } => {
+            let (_, v) = compute_aggregate(*func, arg.as_deref(), group_rows, columns_meta)?;
+            Ok(v)
+        }
+        Expr::Neg(inner) => match eval_having_value(inner, group_rows, columns_meta)? {
+            Value::U64(n) => Ok(Value::I64(-(n as i64))),
+            Value::I64(n) => Ok(Value::I64(-n)),
+            Value::F64(n) => Ok(Value::F64(-n)),
+            other => Err(SqlError::Execution(format!("cannot negate {:?}", other))),
+        },
+        Expr::BinaryOp { left, op, right } => {
+            let l = eval_having_value(left, group_rows, columns_meta)?;
+            let r = eval_having_value(right, group_rows, columns_meta)?;
+            match op {
+                BinOp::And => {
+                    let lv = value_truthy(&l)?;
+                    let rv = value_truthy(&r)?;
+                    Ok(Value::U64(if lv && rv { 1 } else { 0 }))
+                }
+                BinOp::Or => {
+                    let lv = value_truthy(&l)?;
+                    let rv = value_truthy(&r)?;
+                    Ok(Value::U64(if lv || rv { 1 } else { 0 }))
+                }
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => eval_arith(l, r, *op),
+                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq
+                | BinOp::Gt | BinOp::GtEq => {
+                    let cmp = compare_values(&l, &r)?;
+                    let ok = match op {
+                        BinOp::Eq => cmp == Ordering::Equal,
+                        BinOp::NotEq => cmp != Ordering::Equal,
+                        BinOp::Lt => cmp == Ordering::Less,
+                        BinOp::LtEq => cmp != Ordering::Greater,
+                        BinOp::Gt => cmp == Ordering::Greater,
+                        BinOp::GtEq => cmp != Ordering::Less,
+                        _ => unreachable!(),
+                    };
+                    Ok(Value::U64(if ok { 1 } else { 0 }))
+                }
+            }
+        }
+    }
+}
 
     // ---------- С GROUP BY: валидация ----------
 
@@ -673,12 +763,18 @@ fn execute_aggregate_query(
     // ---------- Проекция по группам ----------
     let mut projected_rows = Vec::with_capacity(groups.len());
     for (_key, group_rows) in groups {
+        // NEW: HAVING фильтрует группы
+        if let Some(h) = &having {
+            if !eval_having(h, &group_rows, columns_meta)? {
+                continue;
+            }
+        }
         let mut result_row = Vec::with_capacity(columns.len());
         for item in &columns {
             match item {
                 SelectItem::Aggregate { func, arg, alias: _ } => {
-                    let (_, v) = compute_aggregate(
-                        *func, arg.as_deref(), &group_rows, columns_meta)?;
+                    let (_, v) =
+                        compute_aggregate(*func, arg.as_deref(), &group_rows, columns_meta)?;
                     result_row.push(v);
                 }
                 SelectItem::Column { name, alias: _ } => {
@@ -2411,15 +2507,89 @@ mod tests {
         assert!(r.is_err());
     }
 
+    // ---------- E1.2c: HAVING ----------
+
     #[test]
-    fn having_is_not_yet_supported() {
+    fn having_count_gt() {
         let (_dir, data, wal) = setup();
         let mut db = Database::open(&data, &wal).unwrap();
         execute(&mut db, "CREATE TABLE t (cat TEXT)").unwrap();
         execute(&mut db, "INSERT INTO t VALUES ('a')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b')").unwrap();
         let r = execute(&mut db,
-            "SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 1");
-        assert!(r.is_err());
+            "SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 1").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(2)]);
+    }
+
+    #[test]
+    fn having_sum_gt() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, SUM(price) FROM t GROUP BY cat HAVING SUM(price) > 10").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(30)]);
+    }
+
+    #[test]
+    fn having_and_order_by() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 15)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('c', 100)").unwrap();
+        // SUM(price): a=30, b=20, c=100
+        // HAVING > 20 → отбрасывает b (20 не > 20), оставляет a=30 и c=100
+        let r = execute(&mut db,
+            "SELECT cat, SUM(price) AS total FROM t GROUP BY cat \
+             HAVING SUM(price) > 20 ORDER BY total DESC").unwrap();
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0], vec![Value::Text("c".into()), Value::U64(100)]);
+        assert_eq!(r.rows[1], vec![Value::Text("a".into()), Value::U64(30)]);
+    }
+
+    #[test]
+    fn having_filters_all_out() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a')").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b')").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 5").unwrap();
+        assert_eq!(r.rows.len(), 0);
+    }
+
+    #[test]
+    fn having_without_group_by_on_all_rows() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in 1..=3 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        // Одна группа = все строки. COUNT(*) = 3 > 2 → true
+        let r = execute(&mut db, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 2").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::U64(3)]);
+    }
+
+    #[test]
+    fn having_without_group_by_filters_out() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (n INTEGER)").unwrap();
+        for i in 1..=3 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        // COUNT(*) = 3 > 10 → false → пусто
+        let r = execute(&mut db, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 10").unwrap();
+        assert_eq!(r.rows.len(), 0);
     }
 
 }   
