@@ -199,7 +199,7 @@ fn execute_in_txn(
             }
         }
 
-        Statement::Insert { table, values } => {
+        Statement::Insert { table, columns: _, values } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
@@ -1298,7 +1298,7 @@ fn build_plan(
         Statement::DropTable { name } => {
             out.push(format!("{}DropTable(name=\"{}\")", indent, name));
         }
-        Statement::Insert { table, values } => {
+        Statement::Insert { table, columns: _, values } => {
             require_table(db, table)?;
             out.push(format!(
                 "{}Insert(table=\"{}\", values={})",

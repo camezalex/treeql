@@ -16,6 +16,7 @@ pub enum Token {
     As,
     // Типы колонок
     Integer, Text,
+    AutoIncrement,
     // Знаки препинания / операторы
     LParen, RParen, Comma, Semicolon, Star,
     Plus, Minus, Slash,
@@ -136,6 +137,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "INT"     => Token::Integer,
                 "TEXT"    => Token::Text,
                 "VARCHAR" => Token::Text,
+                "AUTOINCREMENT" | "AUTO_INCREMENT" => Token::AutoIncrement,
                 "AND"     => Token::And,
                 "OR"      => Token::Or,
                 "UPDATE"  => Token::Update,
@@ -258,5 +260,11 @@ mod tests {
         assert_eq!(toks("LIMIT 10 OFFSET 20"), vec![
             Token::Limit, Token::Int(10), Token::Offset, Token::Int(20), Token::Eof,
         ]);
+    }
+
+    #[test]
+    fn autoincrement_token() {
+        assert_eq!(toks("AUTOINCREMENT"), vec![Token::AutoIncrement, Token::Eof]);
+        assert_eq!(toks("auto_increment"), vec![Token::AutoIncrement, Token::Eof]);
     }
 }

@@ -19,7 +19,11 @@ use crate::database::ColumnType;
 pub enum Statement {
     CreateTable { name: String, columns: Vec<ColumnDef> },
     DropTable { name: String },
-    Insert { table: String, values: Vec<Expr> },
+        Insert {
+        table: String,
+        columns: Option<Vec<String>>,                  // ← NEW
+        values: Vec<Expr>,
+    },
     Select {
         table: String,
         table_alias: Option<String>,                   // ← NEW
@@ -50,6 +54,7 @@ pub enum Statement {
 pub struct ColumnDef {
     pub name: String,
     pub kind: ColumnType,
+    pub auto_increment: bool,                          // ← NEW
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,7 +253,18 @@ impl Parser {
                 other => return Err(SqlError::Parse(format!(
                     "expected column type (INTEGER or TEXT), got {:?}", other))),
             };
-            columns.push(ColumnDef { name: col_name, kind });
+            // NEW: опциональный AUTOINCREMENT
+            let auto_increment = if matches!(self.peek(), Token::AutoIncrement) {
+                self.advance();
+                if kind != ColumnType::U64 {
+                    return Err(SqlError::Parse(
+                        "AUTOINCREMENT is only allowed on INTEGER columns".into()));
+                }
+                true
+            } else {
+                false
+            };
+            columns.push(ColumnDef { name: col_name, kind, auto_increment });
             match self.peek() {
                 Token::Comma => { self.advance(); }
                 Token::RParen => { self.advance(); break; }
@@ -287,6 +303,25 @@ impl Parser {
         self.expect(&Token::Insert)?;
         self.expect(&Token::Into)?;
         let table = self.expect_ident()?;
+
+        // NEW: опциональный список колонок (col1, col2, ...)
+        let columns: Option<Vec<String>> = if matches!(self.peek(), Token::LParen) {
+            self.advance();
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.expect_ident()?);
+                match self.peek() {
+                    Token::Comma => { self.advance(); }
+                    Token::RParen => { self.advance(); break; }
+                    other => return Err(SqlError::Parse(format!(
+                        "expected ',' or ')' in column list, got {:?}", other))),
+                }
+            }
+            Some(cols)
+        } else {
+            None
+        };
+
         self.expect(&Token::Values)?;
         self.expect(&Token::LParen)?;
         let mut values = Vec::new();
@@ -300,7 +335,7 @@ impl Parser {
             }
         }
         self.eat_semicolon();
-        Ok(Statement::Insert { table, values })
+        Ok(Statement::Insert { table, columns, values })
     }
 
     fn parse_select(&mut self) -> Result<Statement, SqlError> {
@@ -628,8 +663,8 @@ mod tests {
         assert_eq!(s, Statement::CreateTable {
             name: "users".into(),
             columns: vec![
-                ColumnDef { name: "id".into(), kind: ColumnType::U64 },
-                ColumnDef { name: "name".into(), kind: ColumnType::Text },
+                ColumnDef { name: "id".into(), kind: ColumnType::U64, auto_increment: false },
+                ColumnDef { name: "name".into(), kind: ColumnType::Text, auto_increment: false },
             ],
         });
     }
@@ -704,6 +739,7 @@ mod tests {
         let s = parse("INSERT INTO users VALUES (1, 'alice', NULL)").unwrap();
         assert_eq!(s, Statement::Insert {
             table: "users".into(),
+            columns: None,
             values: vec![
                 Expr::Literal(Literal::Int(1)),
                 Expr::Literal(Literal::Str("alice".into())),
@@ -1074,5 +1110,49 @@ mod tests {
         assert_eq!(column, "n");
         assert!(!ascending);
         assert_eq!(limit, Some(3));
+    }
+
+    #[test]
+    fn parse_auto_increment_column() {
+        let s = parse("CREATE TABLE t (id INTEGER AUTOINCREMENT, name TEXT)").unwrap();
+        let Statement::CreateTable { columns, .. } = s else { panic!() };
+        assert_eq!(columns.len(), 2);
+        assert!(columns[0].auto_increment);
+        assert!(!columns[1].auto_increment);
+    }
+
+    #[test]
+    fn parse_auto_increment_underscore_form() {
+        let s = parse("CREATE TABLE t (id INTEGER AUTO_INCREMENT)").unwrap();
+        let Statement::CreateTable { columns, .. } = s else { panic!() };
+        assert!(columns[0].auto_increment);
+    }
+
+    #[test]
+    fn parse_auto_increment_on_text_is_error() {
+        assert!(parse("CREATE TABLE t (id TEXT AUTOINCREMENT)").is_err());
+    }
+
+    #[test]
+    fn parse_insert_with_column_list() {
+        let s = parse("INSERT INTO users (name) VALUES ('alice')").unwrap();
+        let Statement::Insert { table, columns, values } = s else { panic!() };
+        assert_eq!(table, "users");
+        assert_eq!(columns, Some(vec!["name".into()]));
+        assert_eq!(values.len(), 1);
+    }
+
+    #[test]
+    fn parse_insert_with_multiple_columns() {
+        let s = parse("INSERT INTO users (name, email) VALUES ('a', 'b')").unwrap();
+        let Statement::Insert { columns, .. } = s else { panic!() };
+        assert_eq!(columns, Some(vec!["name".into(), "email".into()]));
+    }
+
+    #[test]
+    fn parse_insert_without_column_list() {
+        let s = parse("INSERT INTO users VALUES (1, 'alice')").unwrap();
+        let Statement::Insert { columns, .. } = s else { panic!() };
+        assert!(columns.is_none());
     }
 }
