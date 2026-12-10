@@ -183,6 +183,13 @@ fn execute_in_txn(
 ) -> Result<QueryResult, SqlError> {
     match stmt {
         Statement::CreateTable { name, columns } => {
+            let auto_count = columns.iter().filter(|c| c.auto_increment).count();
+            if auto_count > 1 {
+                return Err(SqlError::Execution(format!(
+                    "table '{}': only one AUTOINCREMENT column is allowed, got {}",
+                    name, auto_count
+                )));
+            }
             let cols: Vec<Column> = columns
                 .into_iter()
                 .map(|c| Column::new_with_auto(c.name, c.kind, c.auto_increment))
@@ -211,7 +218,8 @@ fn execute_in_txn(
                 .collect::<Result<_, _>>()?;
 
             // Построить полную строку в порядке схемы
-            let vals: Vec<Value> = match &columns {
+                        // Построить полную строку в порядке схемы
+            let mut vals: Vec<Value> = match &columns {
                 None => {
                     // Без списка колонок — values 1:1 к схеме (как раньше)
                     if raw_vals.len() != meta.columns.len() {
@@ -261,7 +269,19 @@ fn execute_in_txn(
                     out
                 }
             };
-
+            // ---------- AUTO_INCREMENT ----------
+            // Для каждой auto-колонки: если значение NULL (не указано или явно NULL) —
+            // сгенерировать max(existing) + 1.
+            for (idx, col) in meta.columns.iter().enumerate() {
+                if !col.auto_increment {
+                    continue;
+                }
+                if !matches!(vals[idx], Value::Null) {
+                    continue; // значение задано явно — не трогаем
+                }
+                let next = compute_next_auto_value(db, txn, &table, idx, &meta)?;
+                vals[idx] = Value::U64(next);
+            }
             let bytes = encode_row(&vals, &meta.columns)?;
             let row_id = db.insert_row(txn, &table, &bytes)?;
             let mut meta = meta;
@@ -620,6 +640,28 @@ fn resolve_order_by_target(
         }
     }
     Ok(None)
+}
+
+/// Найти `max(existing_value) + 1` для auto-increment-колонки.
+/// O(N) scan: для маленькой таблицы (до ~10k строк) — приемлемо.
+fn compute_next_auto_value(
+    db: &mut Database,
+    txn: TxnId,
+    table: &str,
+    col_idx: usize,
+    meta: &TableMeta,
+) -> Result<u64, SqlError> {
+    let rows = db.scan_rows_at(txn, table)?;
+    let mut max_val: u64 = 0;
+    for (_rid, bytes) in rows {
+        let row = decode_row(&bytes, &meta.columns)?;
+        if let Value::U64(n) = &row[col_idx] {
+            if *n > max_val {
+                max_val = *n;
+            }
+        }
+    }
+    Ok(max_val + 1)
 }
 
 fn apply_limit_offset(
@@ -2791,5 +2833,111 @@ mod tests {
         execute(&mut db, "INSERT INTO t VALUES (7, 'z')").unwrap();
         let r = execute(&mut db, "SELECT a, b FROM t").unwrap();
         assert_eq!(r.rows[0], vec![Value::U64(7), Value::Text("z".into())]);
+    }
+
+    // ---------- E2b.3.3: AUTO_INCREMENT ----------
+
+    #[test]
+    fn auto_increment_first_insert_is_one() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE users (id INTEGER AUTOINCREMENT, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO users (name) VALUES ('alice')").unwrap();
+        let r = execute(&mut db, "SELECT id, name FROM users").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::Text("alice".into())]);
+    }
+
+    #[test]
+    fn auto_increment_sequence() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE users (id INTEGER AUTOINCREMENT, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO users (name) VALUES ('a')").unwrap();
+        execute(&mut db, "INSERT INTO users (name) VALUES ('b')").unwrap();
+        execute(&mut db, "INSERT INTO users (name) VALUES ('c')").unwrap();
+        let r = execute(&mut db, "SELECT id FROM users ORDER BY id").unwrap();
+        assert_eq!(r.rows, vec![
+            vec![Value::U64(1)],
+            vec![Value::U64(2)],
+            vec![Value::U64(3)],
+        ]);
+    }
+
+    #[test]
+    fn auto_increment_with_explicit_id_jumps() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE users (id INTEGER AUTOINCREMENT, name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO users (name, id) VALUES ('a', 100)").unwrap();
+        execute(&mut db, "INSERT INTO users (name) VALUES ('b')").unwrap();
+        let r = execute(&mut db, "SELECT id FROM users ORDER BY id").unwrap();
+        assert_eq!(r.rows, vec![
+            vec![Value::U64(100)],
+            vec![Value::U64(101)],
+        ]);
+    }
+
+    #[test]
+    fn auto_increment_with_null() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER AUTOINCREMENT, v INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (NULL, 42)").unwrap();
+        let r = execute(&mut db, "SELECT id, v FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::U64(42)]);
+    }
+
+    #[test]
+    fn auto_increment_with_explicit_zero() {
+        // В форме без колонок 0 — это явное значение, а не NULL → не генерируем
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER AUTOINCREMENT, v INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (0, 7)").unwrap();
+        let r = execute(&mut db, "SELECT id, v FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(0), Value::U64(7)]);
+    }
+
+    #[test]
+    fn two_autoincrement_columns_is_error() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        let r = execute(&mut db,
+            "CREATE TABLE t (a INTEGER AUTOINCREMENT, b INTEGER AUTOINCREMENT)");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn auto_increment_in_middle_of_schema() {
+        // id может быть не первой колонкой
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (name TEXT, id INTEGER AUTOINCREMENT)").unwrap();
+        execute(&mut db, "INSERT INTO t (name) VALUES ('x')").unwrap();
+        let r = execute(&mut db, "SELECT id, name FROM t").unwrap();
+        assert_eq!(r.rows[0], vec![Value::U64(1), Value::Text("x".into())]);
+    }
+
+    #[test]
+    fn auto_increment_persists_across_reopen() {
+        let (_dir, data, wal) = setup();
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            execute(&mut db, "CREATE TABLE t (id INTEGER AUTOINCREMENT, v INTEGER)").unwrap();
+            execute(&mut db, "INSERT INTO t (v) VALUES (10)").unwrap();
+            execute(&mut db, "INSERT INTO t (v) VALUES (20)").unwrap();
+            db.flush().unwrap();
+        }
+        {
+            let mut db = Database::open(&data, &wal).unwrap();
+            execute(&mut db, "INSERT INTO t (v) VALUES (30)").unwrap();
+            let r = execute(&mut db, "SELECT id FROM t ORDER BY id").unwrap();
+            assert_eq!(r.rows, vec![
+                vec![Value::U64(1)],
+                vec![Value::U64(2)],
+                vec![Value::U64(3)],
+            ]);
+        }
     }
 }   
