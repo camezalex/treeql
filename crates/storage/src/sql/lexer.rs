@@ -10,6 +10,7 @@ pub enum Token {
     // Ключевые слова
     Create, Table, Insert, Into, Values, Select, From, Where,
     Order, By, Asc, Desc, Delete, Drop, Null, Not,
+    Group, Having,
     And, Or, Update, Set, Explain, Index, On, Unique, Analyze,
     Vacuum, Begin, Commit, Rollback,
     As,
@@ -121,6 +122,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "WHERE"   => Token::Where,
                 "ORDER"   => Token::Order,
                 "BY"      => Token::By,
+                "GROUP"   => Token::Group,
+                "HAVING"  => Token::Having,
                 "ASC"     => Token::Asc,
                 "DESC"    => Token::Desc,
                 "DELETE"  => Token::Delete,
@@ -235,5 +238,16 @@ mod tests {
     #[test]
     fn unknown_char_is_error() {
         assert!(tokenize("@").is_err());
+    }
+
+    #[test]
+    fn group_by_having_tokens() {
+        assert_eq!(toks("GROUP BY x HAVING y"), vec![
+            Token::Group, Token::By,
+            Token::Ident("x".into()),
+            Token::Having,
+            Token::Ident("y".into()),
+            Token::Eof,
+        ]);
     }
 }

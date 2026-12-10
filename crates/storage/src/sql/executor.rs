@@ -220,7 +220,7 @@ fn execute_in_txn(
             )))
         }
 
-        Statement::Select { table, table_alias: _, columns, where_clause, order_by } => {
+            Statement::Select { table, table_alias: _, columns, where_clause, order_by, .. } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
@@ -611,6 +611,9 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
                 other => Err(SqlError::Execution(format!("cannot negate {:?}", other))),
             }
         }
+        Expr::Aggregate { .. } => Err(SqlError::Execution(
+            "aggregate functions are only allowed in HAVING (and not yet supported there)".into()
+        )),
         Expr::BinaryOp { left, op, right } => {
             let l = eval_expr(left, row, columns)?;
             let r = eval_expr(right, row, columns)?;
@@ -1052,7 +1055,7 @@ fn build_plan(
             }
             out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
         }
-        Statement::Select { table, table_alias: _, columns, where_clause, order_by } => {
+        Statement::Select { table, table_alias: _, columns, where_clause, order_by, .. } => {
             require_table(db, table)?;
 
             let proj: Vec<String> = columns
@@ -1155,6 +1158,19 @@ fn format_expr(e: &Expr) -> String {
         Expr::Literal(Literal::Null) => "NULL".into(),
         Expr::Column(n) => n.clone(),
         Expr::Neg(inner) => format!("-{}", format_expr(inner)),
+        Expr::Aggregate { func, arg } => {
+            let name = match func {
+                AggFunc::Count => "COUNT",
+                AggFunc::Sum => "SUM",
+                AggFunc::Avg => "AVG",
+                AggFunc::Min => "MIN",
+                AggFunc::Max => "MAX",
+            };
+            match arg {
+                Some(c) => format!("{}({})", name, c),
+                None => format!("{}(*)", name),
+            }
+        }
         Expr::BinaryOp { left, op, right } => {
             let op_s = match op {
                 BinOp::Eq => "=", BinOp::NotEq => "!=",

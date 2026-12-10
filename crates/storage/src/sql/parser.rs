@@ -25,7 +25,10 @@ pub enum Statement {
         table_alias: Option<String>,                   // ← NEW
         columns: Vec<SelectItem>,
         where_clause: Option<Expr>,
+        group_by: Vec<String>,                         // ← NEW
+        having: Option<Expr>, 
         order_by: Option<OrderBy>,
+
     },
     Update {
         table: String,
@@ -66,7 +69,8 @@ pub enum Expr {
     Literal(Literal),
     Column(String),
     BinaryOp { left: Box<Expr>, op: BinOp, right: Box<Expr> },
-    Neg(Box<Expr>),                                    // ← NEW
+    Neg(Box<Expr>),
+    Aggregate { func: AggFunc, arg: Option<String> },  // ← NEW
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,9 +307,35 @@ impl Parser {
         }
         self.expect(&Token::From)?;
         let table = self.expect_ident()?;
-        let table_alias = self.parse_optional_alias()?;    // ← NEW
+        let table_alias = self.parse_optional_alias()?;
 
         let where_clause = if matches!(self.peek(), Token::Where) {
+            self.advance();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        // ---------- NEW: GROUP BY col1, col2 ----------
+        let group_by = if matches!(self.peek(), Token::Group) {
+            self.advance();
+            self.expect(&Token::By)?;
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.expect_ident()?);
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            cols
+        } else {
+            Vec::new()
+        };
+
+        // ---------- NEW: HAVING expr ----------
+        let having = if matches!(self.peek(), Token::Having) {
             self.advance();
             Some(self.parse_expr()?)
         } else {
@@ -327,7 +357,15 @@ impl Parser {
         };
 
         self.eat_semicolon();
-        Ok(Statement::Select { table, table_alias, columns, where_clause, order_by })
+        Ok(Statement::Select {
+            table,
+            table_alias,
+            columns,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+        })
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
@@ -506,7 +544,36 @@ impl Parser {
             Token::Int(n)  => { self.advance(); Ok(Expr::Literal(Literal::Int(n))) }
             Token::Str(s)  => { self.advance(); Ok(Expr::Literal(Literal::Str(s))) }
             Token::Null    => { self.advance(); Ok(Expr::Literal(Literal::Null)) }
-            Token::Ident(n) => { self.advance(); Ok(Expr::Column(n)) }
+            Token::Ident(name) => {
+                // IDENT '(' ... ')' → агрегат в выражении (только для HAVING)
+                if self.tokens.get(self.pos + 1) == Some(&Token::LParen) {
+                    let func = match name.to_ascii_uppercase().as_str() {
+                        "COUNT" => AggFunc::Count,
+                        "SUM"   => AggFunc::Sum,
+                        "AVG"   => AggFunc::Avg,
+                        "MIN"   => AggFunc::Min,
+                        "MAX"   => AggFunc::Max,
+                        other => return Err(SqlError::Parse(format!(
+                            "unknown function '{}'", other))),
+                    };
+                    self.advance(); // имя функции
+                    self.advance(); // '('
+                    let arg: Option<String> = if matches!(self.peek(), Token::Star) {
+                        if !matches!(func, AggFunc::Count) {
+                            return Err(SqlError::Parse(
+                                "'*' allowed only inside COUNT(*)".into()));
+                        }
+                        self.advance();
+                        None
+                    } else {
+                        Some(self.expect_ident()?)
+                    };
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Aggregate { func, arg });
+                }
+                self.advance();
+                Ok(Expr::Column(name))
+            }
             Token::LParen  => {
                 self.advance();
                 let e = self.parse_expr()?;
@@ -550,6 +617,8 @@ mod tests {
             where_clause: None,
             order_by: None,
             table_alias: None,
+            group_by: vec![],
+            having: None,
         });
     }
 
@@ -565,6 +634,8 @@ mod tests {
             where_clause: None,
             order_by: None,
             table_alias: None,
+            group_by: vec![],
+            having: None,
         });
     }
 
@@ -809,7 +880,7 @@ mod tests {
         assert_eq!(table, "users");
         assert_eq!(table_alias, Some("u".into()));
     }
-    
+
     #[test]
     fn parse_update_arithmetic() {
         let s = parse("UPDATE counters SET value = value + 1 WHERE id = 5").unwrap();
@@ -826,5 +897,92 @@ mod tests {
         assert_eq!(columns, vec![SelectItem::Aggregate {
             func: AggFunc::Count, arg: None, alias: Some("n".into()),
         }]);
+    }
+
+    #[test]
+    fn parse_group_by_single() {
+        let s = parse("SELECT category, COUNT(*) FROM products GROUP BY category").unwrap();
+        let Statement::Select { group_by, having, .. } = s else { panic!() };
+        assert_eq!(group_by, vec!["category"]);
+        assert!(having.is_none());
+    }
+
+    #[test]
+    fn parse_group_by_multiple() {
+        let s = parse("SELECT a, b, COUNT(*) FROM t GROUP BY a, b").unwrap();
+        let Statement::Select { group_by, .. } = s else { panic!() };
+        assert_eq!(group_by, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_group_by_with_where_and_order() {
+        let s = parse(
+            "SELECT cat, SUM(price) AS total FROM t WHERE price > 0 \
+             GROUP BY cat ORDER BY total DESC"
+        ).unwrap();
+        let Statement::Select { where_clause, group_by, having, order_by, columns, .. } = s
+            else { panic!() };
+        assert!(where_clause.is_some());
+        assert_eq!(group_by, vec!["cat"]);
+        assert!(having.is_none());
+        let OrderBy { column, ascending } = order_by.unwrap();
+        assert_eq!(column, "total");
+        assert!(!ascending);
+        // и проверим, что alias агрегата сохранился
+        match &columns[1] {
+            SelectItem::Aggregate { func: AggFunc::Sum, alias: Some(a), .. } => {
+                assert_eq!(a, "total");
+            }
+            other => panic!("expected Aggregate Sum AS total, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_having() {
+        let s = parse(
+            "SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 1"
+        ).unwrap();
+        let Statement::Select { group_by, having, .. } = s else { panic!() };
+        assert_eq!(group_by, vec!["cat"]);
+        let h = having.expect("HAVING должен быть Some");
+        match h {
+            Expr::BinaryOp { op: BinOp::Gt, .. } => {}
+            other => panic!("expected Gt in HAVING, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_where_group_having_order_all_together() {
+        let s = parse(
+            "SELECT cat, SUM(price) AS total FROM t WHERE price > 0 \
+             GROUP BY cat HAVING SUM(price) > 100 ORDER BY total"
+        ).unwrap();
+        let Statement::Select { where_clause, group_by, having, order_by, .. } = s
+            else { panic!() };
+        assert!(where_clause.is_some());
+        assert_eq!(group_by, vec!["cat"]);
+        assert!(having.is_some());
+        assert!(order_by.is_some());
+    }
+
+    #[test]
+    fn parse_no_group_by_is_empty_vec() {
+        let s = parse("SELECT * FROM t").unwrap();
+        let Statement::Select { group_by, having, .. } = s else { panic!() };
+        assert!(group_by.is_empty());
+        assert!(having.is_none());
+    }
+
+    #[test]
+    fn parse_having_with_aggregate_in_expr() {
+        let s = parse("SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING SUM(price) > 100").unwrap();
+        let Statement::Select { having, .. } = s else { panic!() };
+        let h = having.expect("HAVING должен быть Some");
+        match h {
+            Expr::BinaryOp { left, op: BinOp::Gt, .. } => {
+                assert!(matches!(*left, Expr::Aggregate { func: AggFunc::Sum, arg: Some(_) }));
+            }
+            other => panic!("expected Gt with Aggregate left, got {:?}", other),
+        }
     }
 }
