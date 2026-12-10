@@ -28,7 +28,8 @@ pub enum Statement {
         group_by: Vec<String>,                         // ← NEW
         having: Option<Expr>, 
         order_by: Option<OrderBy>,
-
+        limit: Option<u64>,                            // ← NEW
+        offset: Option<u64>, 
     },
     Update {
         table: String,
@@ -143,6 +144,14 @@ impl Parser {
             other => Err(SqlError::Parse(format!("expected identifier, got {:?}", other))),
         }
     }
+
+    fn expect_non_negative_int(&mut self, what: &str) -> Result<u64, SqlError> {
+        match self.advance() {
+            Token::Int(n) if n >= 0 => Ok(n as u64),
+            other => Err(SqlError::Parse(format!(
+                "expected non-negative integer after {}, got {:?}", what, other))),
+        }
+    }    
 
     fn parse_optional_alias(&mut self) -> Result<Option<String>, SqlError> {
         if matches!(self.peek(), Token::As) {
@@ -356,6 +365,21 @@ impl Parser {
             None
         };
 
+        // ---------- LIMIT / OFFSET (в любом порядке, каждый — один раз) ----------
+        let mut limit: Option<u64> = None;
+        let mut offset: Option<u64> = None;
+        loop {
+            if matches!(self.peek(), Token::Limit) && limit.is_none() {
+                self.advance();
+                limit = Some(self.expect_non_negative_int("LIMIT")?);
+            } else if matches!(self.peek(), Token::Offset) && offset.is_none() {
+                self.advance();
+                offset = Some(self.expect_non_negative_int("OFFSET")?);
+            } else {
+                break;
+            }
+        }
+
         self.eat_semicolon();
         Ok(Statement::Select {
             table,
@@ -365,6 +389,8 @@ impl Parser {
             group_by,
             having,
             order_by,
+            limit,
+            offset,
         })
     }
 
@@ -619,6 +645,8 @@ mod tests {
             table_alias: None,
             group_by: vec![],
             having: None,
+            limit: None,
+            offset: None,
         });
     }
 
@@ -636,6 +664,8 @@ mod tests {
             table_alias: None,
             group_by: vec![],
             having: None,
+            limit: None,
+            offset: None,
         });
     }
 
@@ -984,5 +1014,65 @@ mod tests {
             }
             other => panic!("expected Gt with Aggregate left, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn parse_limit_only() {
+        let s = parse("SELECT * FROM t LIMIT 10").unwrap();
+        let Statement::Select { limit, offset, .. } = s else { panic!() };
+        assert_eq!(limit, Some(10));
+        assert_eq!(offset, None);
+    }
+
+    #[test]
+    fn parse_limit_offset() {
+        let s = parse("SELECT * FROM t LIMIT 10 OFFSET 20").unwrap();
+        let Statement::Select { limit, offset, .. } = s else { panic!() };
+        assert_eq!(limit, Some(10));
+        assert_eq!(offset, Some(20));
+    }
+
+    #[test]
+    fn parse_offset_before_limit() {
+        let s = parse("SELECT * FROM t OFFSET 20 LIMIT 10").unwrap();
+        let Statement::Select { limit, offset, .. } = s else { panic!() };
+        assert_eq!(limit, Some(10));
+        assert_eq!(offset, Some(20));
+    }
+
+    #[test]
+    fn parse_offset_only() {
+        let s = parse("SELECT * FROM t OFFSET 5").unwrap();
+        let Statement::Select { limit, offset, .. } = s else { panic!() };
+        assert_eq!(limit, None);
+        assert_eq!(offset, Some(5));
+    }
+
+    #[test]
+    fn parse_limit_with_order_by() {
+        let s = parse("SELECT * FROM t ORDER BY id DESC LIMIT 3 OFFSET 1").unwrap();
+        let Statement::Select { limit, offset, order_by, .. } = s else { panic!() };
+        assert_eq!(limit, Some(3));
+        assert_eq!(offset, Some(1));
+        assert!(order_by.is_some());
+    }
+
+    #[test]
+    fn parse_negative_limit_is_error() {
+        assert!(parse("SELECT * FROM t LIMIT -5").is_err());
+    }
+
+    #[test]
+    fn parse_limit_with_group_by() {
+        let s = parse(
+            "SELECT cat, COUNT(*) AS n FROM t GROUP BY cat HAVING COUNT(*) > 1 ORDER BY n DESC LIMIT 3"
+        ).unwrap();
+        let Statement::Select { group_by, having, order_by, limit, .. } = s else { panic!() };
+        assert_eq!(group_by, vec!["cat"]);
+        assert!(having.is_some());
+        let OrderBy { column, ascending } = order_by.unwrap();
+        assert_eq!(column, "n");
+        assert!(!ascending);
+        assert_eq!(limit, Some(3));
     }
 }

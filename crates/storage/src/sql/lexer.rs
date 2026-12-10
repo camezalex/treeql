@@ -10,7 +10,7 @@ pub enum Token {
     // Ключевые слова
     Create, Table, Insert, Into, Values, Select, From, Where,
     Order, By, Asc, Desc, Delete, Drop, Null, Not,
-    Group, Having,
+    Group, Having, Limit, Offset,
     And, Or, Update, Set, Explain, Index, On, Unique, Analyze,
     Vacuum, Begin, Commit, Rollback,
     As,
@@ -124,6 +124,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "BY"      => Token::By,
                 "GROUP"   => Token::Group,
                 "HAVING"  => Token::Having,
+                "LIMIT"   => Token::Limit,
+                "OFFSET"  => Token::Offset,
                 "ASC"     => Token::Asc,
                 "DESC"    => Token::Desc,
                 "DELETE"  => Token::Delete,
@@ -248,6 +250,13 @@ mod tests {
             Token::Having,
             Token::Ident("y".into()),
             Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn limit_offset_tokens() {
+        assert_eq!(toks("LIMIT 10 OFFSET 20"), vec![
+            Token::Limit, Token::Int(10), Token::Offset, Token::Int(20), Token::Eof,
         ]);
     }
 }

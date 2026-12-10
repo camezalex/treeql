@@ -223,6 +223,7 @@ fn execute_in_txn(
 
         Statement::Select {
             table, table_alias: _, columns, where_clause, group_by, having, order_by,
+            limit, offset,
         } => {
             let meta = db
                 .get_table(&table)?
@@ -252,9 +253,11 @@ fn execute_in_txn(
 
             // ---------- Ветка агрегатов ----------
             if has_aggregates {
-                return execute_aggregate_query(
+                let mut result = execute_aggregate_query(
                     columns, group_by, having, order_by, rows, &meta.columns,
-                );
+                )?;
+                result.rows = apply_limit_offset(result.rows, limit, offset);
+                return Ok(result);
             }
             // ---------- Ветка обычного SELECT ----------
             let (headers, projection) = resolve_projection(&columns, &meta.columns)?;
@@ -317,6 +320,7 @@ fn execute_in_txn(
                 })
                 .collect::<Result<_, _>>()?;
 
+            let projected = apply_limit_offset(projected, limit, offset);
             Ok(QueryResult::select(headers, projected))
         }
         Statement::Update { table, assignments, where_clause } => {
@@ -564,6 +568,18 @@ fn resolve_order_by_target(
         }
     }
     Ok(None)
+}
+
+fn apply_limit_offset(
+    rows: Vec<Vec<Value>>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+) -> Vec<Vec<Value>> {
+    let off = offset.unwrap_or(0) as usize;
+    match limit {
+        Some(l) => rows.into_iter().skip(off).take(l as usize).collect(),
+        None => rows.into_iter().skip(off).collect(),
+    }
 }
 
 fn execute_aggregate_query(
@@ -2590,6 +2606,68 @@ mod tests {
         // COUNT(*) = 3 > 10 → false → пусто
         let r = execute(&mut db, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 10").unwrap();
         assert_eq!(r.rows.len(), 0);
+    }
+
+    // ---------- E2a: LIMIT / OFFSET ----------
+
+    #[test]
+    fn limit_only() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 1..=10u64 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT id FROM t ORDER BY id LIMIT 3").unwrap();
+        assert_eq!(r.rows.len(), 3);
+        assert_eq!(r.rows[0], vec![Value::U64(1)]);
+        assert_eq!(r.rows[2], vec![Value::U64(3)]);
+    }
+
+    #[test]
+    fn limit_with_offset() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 1..=10u64 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 5").unwrap();
+        assert_eq!(r.rows.len(), 3);
+        assert_eq!(r.rows[0], vec![Value::U64(6)]);
+        assert_eq!(r.rows[2], vec![Value::U64(8)]);
+    }
+
+    #[test]
+    fn offset_past_end_returns_empty() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 1..=5u64 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT id FROM t OFFSET 100").unwrap();
+        assert_eq!(r.rows.len(), 0);
+    }
+
+    #[test]
+    fn limit_larger_than_result() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (id INTEGER)").unwrap();
+        for i in 1..=3u64 { execute(&mut db, &format!("INSERT INTO t VALUES ({})", i)).unwrap(); }
+        let r = execute(&mut db, "SELECT id FROM t LIMIT 100").unwrap();
+        assert_eq!(r.rows.len(), 3);
+    }
+
+    #[test]
+    fn limit_with_group_by() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 30)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('c', 10)").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, SUM(price) AS total FROM t GROUP BY cat \
+             ORDER BY total DESC LIMIT 2").unwrap();
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(30)]);
+        assert_eq!(r.rows[1], vec![Value::Text("b".into()), Value::U64(20)]);
     }
 
 }   
