@@ -7,6 +7,7 @@ use super::parser::{AggFunc, BinOp, Expr, Literal, OrderBy, SelectItem, Statemen
 use super::SqlError;
 use crate::database::{Column, ColumnType, Database, IndexMeta, TableMeta};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use crate::wal::TxnId;
 
 
@@ -220,7 +221,9 @@ fn execute_in_txn(
             )))
         }
 
-            Statement::Select { table, table_alias: _, columns, where_clause, order_by, .. } => {
+        Statement::Select {
+            table, table_alias: _, columns, where_clause, group_by, having, order_by,
+        } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
@@ -249,34 +252,15 @@ fn execute_in_txn(
 
             // ---------- Ветка агрегатов ----------
             if has_aggregates {
-                for item in &columns {
-                    if !matches!(item, SelectItem::Aggregate { .. }) {
-                        return Err(SqlError::Execution(
-                            "cannot mix aggregate and non-aggregate columns \
-                             (GROUP BY is not supported)".into(),
-                        ));
-                    }
-                }
-                if order_by.is_some() {
+                if having.is_some() {
                     return Err(SqlError::Execution(
-                        "ORDER BY with aggregates is not supported".into(),
+                        "HAVING is not yet supported (will be added in E1.2c)".into(),
                     ));
                 }
-
-                let mut headers = Vec::with_capacity(columns.len());
-                let mut result_row = Vec::with_capacity(columns.len());
-                for item in &columns {
-                    if let SelectItem::Aggregate { func, arg, alias } = item {
-                        let (default_h, v) = compute_aggregate(
-                            *func, arg.as_deref(), &rows, &meta.columns)?;
-                        let h = alias.clone().unwrap_or(default_h);
-                        headers.push(h);
-                        result_row.push(v);
-                    }
-                }
-                return Ok(QueryResult::select(headers, vec![result_row]));
+                return execute_aggregate_query(
+                    columns, group_by, order_by, rows, &meta.columns,
+                );
             }
-
             // ---------- Ветка обычного SELECT ----------
             let (headers, projection) = resolve_projection(&columns, &meta.columns)?;
 
@@ -587,6 +571,146 @@ fn resolve_order_by_target(
     Ok(None)
 }
 
+fn execute_aggregate_query(
+    columns: Vec<SelectItem>,
+    group_by: Vec<String>,
+    order_by: Option<OrderBy>,
+    rows: Vec<Vec<Value>>,
+    columns_meta: &[Column],
+) -> Result<QueryResult, SqlError> {
+    // ---------- Без GROUP BY: одна строка со всеми агрегатами ----------
+    if group_by.is_empty() {
+        for item in &columns {
+            if !matches!(item, SelectItem::Aggregate { .. }) {
+                return Err(SqlError::Execution(
+                    "cannot mix aggregate and non-aggregate columns without GROUP BY"
+                        .into(),
+                ));
+            }
+        }
+        if order_by.is_some() {
+            return Err(SqlError::Execution(
+                "ORDER BY with aggregates requires GROUP BY".into(),
+            ));
+        }
+        let mut headers = Vec::with_capacity(columns.len());
+        let mut result_row = Vec::with_capacity(columns.len());
+        for item in &columns {
+            if let SelectItem::Aggregate { func, arg, alias } = item {
+                let (default_h, v) =
+                    compute_aggregate(*func, arg.as_deref(), &rows, columns_meta)?;
+                headers.push(alias.clone().unwrap_or(default_h));
+                result_row.push(v);
+            }
+        }
+        return Ok(QueryResult::select(headers, vec![result_row]));
+    }
+
+    // ---------- С GROUP BY: валидация ----------
+
+    // 1) Все group_by колонки существуют
+    let mut group_indices = Vec::with_capacity(group_by.len());
+    for col_name in &group_by {
+        let idx = columns_meta
+            .iter()
+            .position(|c| &c.name == col_name)
+            .ok_or_else(|| SqlError::Execution(format!(
+                "unknown GROUP BY column '{}'", col_name)))?;
+        group_indices.push(idx);
+    }
+
+    // 2) Все SelectItem::Column должны быть в group_by
+    for item in &columns {
+        if let SelectItem::Column { name, .. } = item {
+            if !group_by.contains(name) {
+                return Err(SqlError::Execution(format!(
+                    "column '{}' must appear in GROUP BY or be wrapped in aggregate",
+                    name
+                )));
+            }
+        }
+    }
+    // Expr и Star с GROUP BY пока не поддерживаем
+    for item in &columns {
+        match item {
+            SelectItem::Expr { .. } => {
+                return Err(SqlError::Execution(
+                    "expressions in SELECT with GROUP BY are not yet supported".into(),
+                ));
+            }
+            SelectItem::Star => {
+                return Err(SqlError::Execution(
+                    "'*' is not allowed with GROUP BY".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- Заголовки ----------
+    let mut headers = Vec::with_capacity(columns.len());
+    for item in &columns {
+        match item {
+            SelectItem::Aggregate { func, arg, alias } => {
+                let (default_h, _) =
+                    compute_aggregate(*func, arg.as_deref(), &[], columns_meta)?;
+                headers.push(alias.clone().unwrap_or(default_h));
+            }
+            SelectItem::Column { name, alias } => {
+                headers.push(alias.clone().unwrap_or_else(|| name.clone()));
+            }
+            _ => unreachable!(),  // проверено выше
+        }
+    }
+
+    // ---------- Группировка ----------
+    let mut groups: BTreeMap<GroupKey, Vec<Vec<Value>>> = BTreeMap::new();
+    for row in rows {
+        let key = GroupKey(group_indices.iter().map(|&i| row[i].clone()).collect());
+        groups.entry(key).or_default().push(row);
+    }
+
+    // ---------- Проекция по группам ----------
+    let mut projected_rows = Vec::with_capacity(groups.len());
+    for (_key, group_rows) in groups {
+        let mut result_row = Vec::with_capacity(columns.len());
+        for item in &columns {
+            match item {
+                SelectItem::Aggregate { func, arg, alias: _ } => {
+                    let (_, v) = compute_aggregate(
+                        *func, arg.as_deref(), &group_rows, columns_meta)?;
+                    result_row.push(v);
+                }
+                SelectItem::Column { name, alias: _ } => {
+                    let idx = columns_meta
+                        .iter()
+                        .position(|c| &c.name == name)
+                        .ok_or_else(|| SqlError::Execution(format!(
+                            "unknown column '{}'", name)))?;
+                    result_row.push(group_rows[0][idx].clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        projected_rows.push(result_row);
+    }
+
+    // ---------- ORDER BY: по алиасу (headers) ----------
+    if let Some(OrderBy { column, ascending }) = order_by {
+        let idx = headers
+            .iter()
+            .position(|h| h == &column)
+            .ok_or_else(|| SqlError::Execution(format!(
+                "unknown ORDER BY column '{}' in aggregate result", column)))?;
+        projected_rows.sort_by(|a, b| {
+            let ord = compare_values(&a[idx], &b[idx]).unwrap_or(Ordering::Equal);
+            if ascending { ord } else { ord.reverse() }
+        });
+    }
+
+    Ok(QueryResult::select(headers, projected_rows))
+}
+
 // ---------- Eval ----------
 
 fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, SqlError> {
@@ -687,6 +811,39 @@ struct IndexRange {
     start: u64,
     end: Option<u64>,
     condition: String,
+}
+
+// ---------- Группировка (E1.2b) ----------
+
+#[derive(Clone)]
+struct GroupKey(Vec<Value>);
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for GroupKey {}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let n = self.0.len().min(other.0.len());
+        for i in 0..n {
+            match compare_values(&self.0[i], &other.0[i]) {
+                Ok(o) if o != Ordering::Equal => return o,
+                Ok(_) => continue,
+                Err(_) => continue,   // несравнимые значения считаем равными
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
 }
 
 fn extract_range_from_where(expr: &Expr) -> Option<IndexRange> {
@@ -1055,7 +1212,9 @@ fn build_plan(
             }
             out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
         }
-        Statement::Select { table, table_alias: _, columns, where_clause, order_by, .. } => {
+        Statement::Select {
+            table, table_alias: _, columns, where_clause, order_by, ..
+        } => {
             require_table(db, table)?;
 
             let proj: Vec<String> = columns
@@ -2165,6 +2324,102 @@ mod tests {
         let r = execute_parsed(&mut db, parse("SELECT * FROM t").unwrap(), &mut active).unwrap();
         assert_eq!(r.rows.len(), 1);
         execute_parsed(&mut db, parse("ROLLBACK").unwrap(), &mut active).unwrap();
+    }
+
+    // ---------- E1.2b: GROUP BY ----------
+
+    #[test]
+    fn group_by_count() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        let r = execute(&mut db, "SELECT cat, COUNT(*) FROM t GROUP BY cat").unwrap();
+        assert_eq!(r.columns, vec!["cat", "COUNT(*)"]);
+        assert_eq!(r.rows.len(), 2);
+        // BTreeMap сортирует ключи → 'a' < 'b'
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(2)]);
+        assert_eq!(r.rows[1], vec![Value::Text("b".into()), Value::U64(1)]);
+    }
+
+    #[test]
+    fn group_by_sum() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        let r = execute(&mut db, "SELECT cat, SUM(price) FROM t GROUP BY cat").unwrap();
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(30)]);
+        assert_eq!(r.rows[1], vec![Value::Text("b".into()), Value::U64(5)]);
+    }
+
+    #[test]
+    fn group_by_with_where() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, COUNT(*) FROM t WHERE price > 5 GROUP BY cat").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0], vec![Value::Text("a".into()), Value::U64(2)]);
+    }
+
+    #[test]
+    fn group_by_order_by_alias() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT, price INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a', 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('b', 5)").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, SUM(price) AS total FROM t GROUP BY cat ORDER BY total").unwrap();
+        assert_eq!(r.columns, vec!["cat", "total"]);
+        assert_eq!(r.rows[0], vec![Value::Text("b".into()), Value::U64(5)]);
+        assert_eq!(r.rows[1], vec![Value::Text("a".into()), Value::U64(30)]);
+    }
+
+    #[test]
+    fn group_by_multiple_columns() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b INTEGER, v INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 1, 10)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 1, 20)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 2, 30)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (2, 1, 40)").unwrap();
+        let r = execute(&mut db,
+            "SELECT a, b, SUM(v) FROM t GROUP BY a, b").unwrap();
+        assert_eq!(r.rows.len(), 3);  // (1,1)=30, (1,2)=30, (2,1)=40
+    }
+
+    #[test]
+    fn group_by_non_grouped_column_fails() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES (1, 2)").unwrap();
+        // b не в GROUP BY и не в агрегате → ошибка
+        let r = execute(&mut db, "SELECT a, b, COUNT(*) FROM t GROUP BY a");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn having_is_not_yet_supported() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (cat TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('a')").unwrap();
+        let r = execute(&mut db,
+            "SELECT cat, COUNT(*) FROM t GROUP BY cat HAVING COUNT(*) > 1");
+        assert!(r.is_err());
     }
 
 }   
