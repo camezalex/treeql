@@ -22,6 +22,7 @@ pub enum Statement {
     Insert { table: String, values: Vec<Expr> },
     Select {
         table: String,
+        table_alias: Option<String>,                   // ← NEW
         columns: Vec<SelectItem>,
         where_clause: Option<Expr>,
         order_by: Option<OrderBy>,
@@ -50,8 +51,9 @@ pub struct ColumnDef {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Star,
-    Column(String),
-    Aggregate(AggFunc, Option<String>),
+    Column { name: String, alias: Option<String> },
+    Aggregate { func: AggFunc, arg: Option<String>, alias: Option<String> },
+    Expr { expr: Expr, alias: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,7 @@ pub enum Expr {
     Literal(Literal),
     Column(String),
     BinaryOp { left: Box<Expr>, op: BinOp, right: Box<Expr> },
+    Neg(Box<Expr>),                                    // ← NEW
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +80,7 @@ pub enum Literal {
 pub enum BinOp {
     Eq, NotEq, Lt, LtEq, Gt, GtEq,
     And, Or,
+    Add, Sub, Mul, Div,                                // ← NEW
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +137,15 @@ impl Parser {
         match self.advance() {
             Token::Ident(s) => Ok(s),
             other => Err(SqlError::Parse(format!("expected identifier, got {:?}", other))),
+        }
+    }
+
+    fn parse_optional_alias(&mut self) -> Result<Option<String>, SqlError> {
+        if matches!(self.peek(), Token::As) {
+            self.advance();
+            Ok(Some(self.expect_ident()?))
+        } else {
+            Ok(None)
         }
     }
 
@@ -290,6 +303,7 @@ impl Parser {
         }
         self.expect(&Token::From)?;
         let table = self.expect_ident()?;
+        let table_alias = self.parse_optional_alias()?;    // ← NEW
 
         let where_clause = if matches!(self.peek(), Token::Where) {
             self.advance();
@@ -313,49 +327,54 @@ impl Parser {
         };
 
         self.eat_semicolon();
-        Ok(Statement::Select { table, columns, where_clause, order_by })
+        Ok(Statement::Select { table, table_alias, columns, where_clause, order_by })
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
+        // 1) Звёздочка
         if matches!(self.peek(), Token::Star) {
             self.advance();
             return Ok(SelectItem::Star);
         }
-        let ident = match self.peek() {
-            Token::Ident(s) => s.clone(),
-            other => return Err(SqlError::Parse(format!(
-                "expected column name or function, got {:?}", other))),
-        };
-        self.advance();
 
-        // Функция? — если за идентификатором идёт '('
-        if matches!(self.peek(), Token::LParen) {
-            let func = match ident.to_ascii_uppercase().as_str() {
-                "COUNT" => AggFunc::Count,
-                "SUM"   => AggFunc::Sum,
-                "AVG"   => AggFunc::Avg,
-                "MIN"   => AggFunc::Min,
-                "MAX"   => AggFunc::Max,
-                other => return Err(SqlError::Parse(format!("unknown function '{}'", other))),
-            };
-            self.advance(); // '('
+        // 2) Агрегат: IDENT '(' ... ')'
+        if let Token::Ident(name) = self.peek().clone() {
+            if self.tokens.get(self.pos + 1) == Some(&Token::LParen) {
+                let func = match name.to_ascii_uppercase().as_str() {
+                    "COUNT" => AggFunc::Count,
+                    "SUM"   => AggFunc::Sum,
+                    "AVG"   => AggFunc::Avg,
+                    "MIN"   => AggFunc::Min,
+                    "MAX"   => AggFunc::Max,
+                    other => return Err(SqlError::Parse(format!("unknown function '{}'", other))),
+                };
+                self.advance(); // имя функции
+                self.advance(); // '('
 
-            let arg: Option<String> = if matches!(self.peek(), Token::Star) {
-                if !matches!(func, AggFunc::Count) {
-                    return Err(SqlError::Parse(
-                        "'*' allowed only inside COUNT(*)".into(),
-                    ));
-                }
-                self.advance();
-                None
-            } else {
-                Some(self.expect_ident()?)
-            };
-            self.expect(&Token::RParen)?;
-            return Ok(SelectItem::Aggregate(func, arg));
+                let arg: Option<String> = if matches!(self.peek(), Token::Star) {
+                    if !matches!(func, AggFunc::Count) {
+                        return Err(SqlError::Parse("'*' allowed only inside COUNT(*)".into()));
+                    }
+                    self.advance();
+                    None
+                } else {
+                    Some(self.expect_ident()?)
+                };
+                self.expect(&Token::RParen)?;
+                let alias = self.parse_optional_alias()?;
+                return Ok(SelectItem::Aggregate { func, arg, alias });
+            }
         }
 
-        Ok(SelectItem::Column(ident))
+        // 3) Выражение (колонка, литерал, арифметика) с опциональным alias
+        let expr = self.parse_additive()?;
+        let alias = self.parse_optional_alias()?;
+
+        // Голая колонка без алиаса — оставляем совместимый вариант Column
+        match expr {
+            Expr::Column(name) => Ok(SelectItem::Column { name, alias }),
+            other => Ok(SelectItem::Expr { expr: other, alias }),
+        }
     }
 
     fn parse_update(&mut self) -> Result<Statement, SqlError> {
@@ -425,7 +444,7 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, SqlError> {
-        let left = self.parse_primary()?;
+        let left = self.parse_additive()?;
         let op = match self.peek() {
             Token::Eq    => BinOp::Eq,
             Token::NotEq => BinOp::NotEq,
@@ -436,8 +455,50 @@ impl Parser {
             _ => return Ok(left),
         };
         self.advance();
-        let right = self.parse_primary()?;
+        let right = self.parse_additive()?;
         Ok(Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) })
+    }
+
+    // 5 + 3 - 2  →  ((5 + 3) - 2)
+    fn parse_additive(&mut self) -> Result<Expr, SqlError> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Token::Plus  => BinOp::Add,
+                Token::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    // 2 * 3 / 4  →  ((2 * 3) / 4)
+    fn parse_multiplicative(&mut self) -> Result<Expr, SqlError> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Token::Star  => BinOp::Mul,
+                Token::Slash => BinOp::Div,
+                _ => break,
+            };
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    // -5, -(-5)
+    fn parse_unary(&mut self) -> Result<Expr, SqlError> {
+        if matches!(self.peek(), Token::Minus) {
+            self.advance();
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        self.parse_primary()
     }
 
     fn parse_primary(&mut self) -> Result<Expr, SqlError> {
@@ -488,6 +549,7 @@ mod tests {
             columns: vec![SelectItem::Star],
             where_clause: None,
             order_by: None,
+            table_alias: None,
         });
     }
 
@@ -496,9 +558,13 @@ mod tests {
         let s = parse("SELECT id, name FROM users").unwrap();
         assert_eq!(s, Statement::Select {
             table: "users".into(),
-            columns: vec![SelectItem::Column("id".into()), SelectItem::Column("name".into())],
+            columns: vec![
+                SelectItem::Column { name: "id".into(), alias: None },
+                SelectItem::Column { name: "name".into(), alias: None },
+            ],
             where_clause: None,
             order_by: None,
+            table_alias: None,
         });
     }
 
@@ -595,14 +661,14 @@ mod tests {
     fn parse_count_star() {
         let s = parse("SELECT COUNT(*) FROM users").unwrap();
         let Statement::Select { columns, .. } = s else { panic!() };
-        assert_eq!(columns, vec![SelectItem::Aggregate(AggFunc::Count, None)]);
+        assert_eq!(columns, vec![SelectItem::Aggregate { func: AggFunc::Count, arg: None, alias: None }]);
     }
 
     #[test]
     fn parse_count_column() {
         let s = parse("SELECT COUNT(id) FROM users").unwrap();
         let Statement::Select { columns, .. } = s else { panic!() };
-        assert_eq!(columns, vec![SelectItem::Aggregate(AggFunc::Count, Some("id".into()))]);
+        assert_eq!(columns, vec![SelectItem::Aggregate { func: AggFunc::Count, arg: Some("id".into()), alias: None }]);
     }
 
     #[test]
@@ -610,10 +676,10 @@ mod tests {
         let s = parse("SELECT SUM(a), AVG(b), MIN(c), MAX(d) FROM t").unwrap();
         let Statement::Select { columns, .. } = s else { panic!() };
         assert_eq!(columns.len(), 4);
-        assert!(matches!(columns[0], SelectItem::Aggregate(AggFunc::Sum, Some(_))));
-        assert!(matches!(columns[1], SelectItem::Aggregate(AggFunc::Avg, Some(_))));
-        assert!(matches!(columns[2], SelectItem::Aggregate(AggFunc::Min, Some(_))));
-        assert!(matches!(columns[3], SelectItem::Aggregate(AggFunc::Max, Some(_))));
+        assert!(matches!(columns[0], SelectItem::Aggregate { func: AggFunc::Sum, arg: Some(_), .. }));
+        assert!(matches!(columns[1], SelectItem::Aggregate { func: AggFunc::Avg, arg: Some(_), .. }));
+        assert!(matches!(columns[2], SelectItem::Aggregate { func: AggFunc::Min, arg: Some(_), .. }));
+        assert!(matches!(columns[3], SelectItem::Aggregate { func: AggFunc::Max, arg: Some(_), .. }));
     }
 
     #[test]
@@ -689,5 +755,76 @@ mod tests {
         assert_eq!(parse("BEGIN;").unwrap(), Statement::Begin);
         assert_eq!(parse("COMMIT").unwrap(), Statement::Commit);
         assert_eq!(parse("ROLLBACK").unwrap(), Statement::Rollback);
+    }
+
+    #[test]
+    fn parse_arith_precedence() {
+        let s = parse("SELECT 1 + 2 * 3 FROM t").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        let SelectItem::Expr { expr, .. } = &columns[0] else { panic!() };
+        match expr {
+            Expr::BinaryOp { op: BinOp::Add, right, .. } => {
+                assert!(matches!(**right, Expr::BinaryOp { op: BinOp::Mul, .. }));
+            }
+            other => panic!("expected Add at root, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_unary_minus() {
+        let s = parse("SELECT -5 FROM t").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        match &columns[0] {
+            SelectItem::Expr { expr: Expr::Neg(_), alias: None } => {}
+            other => panic!("expected Neg, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_column_alias() {
+        let s = parse("SELECT id AS user_id FROM users").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        assert_eq!(columns, vec![SelectItem::Column {
+            name: "id".into(), alias: Some("user_id".into()),
+        }]);
+    }
+
+    #[test]
+    fn parse_expr_alias() {
+        let s = parse("SELECT price * qty AS total FROM orders").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        match &columns[0] {
+            SelectItem::Expr { expr: Expr::BinaryOp { op: BinOp::Mul, .. },
+                               alias: Some(a) } => assert_eq!(a, "total"),
+            other => panic!("expected Expr(Mul) AS total, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_table_alias() {
+        // В E1.1 `u.id` (квалифицированные имена) ещё не поддерживаются —
+        // проверим только сам факт `FROM users AS u`.
+        let s = parse("SELECT id FROM users AS u").unwrap();
+        let Statement::Select { table, table_alias, .. } = s else { panic!() };
+        assert_eq!(table, "users");
+        assert_eq!(table_alias, Some("u".into()));
+    }
+    
+    #[test]
+    fn parse_update_arithmetic() {
+        let s = parse("UPDATE counters SET value = value + 1 WHERE id = 5").unwrap();
+        let Statement::Update { assignments, .. } = s else { panic!() };
+        let (col, expr) = &assignments[0];
+        assert_eq!(col, "value");
+        assert!(matches!(expr, Expr::BinaryOp { op: BinOp::Add, .. }));
+    }
+
+    #[test]
+    fn parse_count_star_alias() {
+        let s = parse("SELECT COUNT(*) AS n FROM users").unwrap();
+        let Statement::Select { columns, .. } = s else { panic!() };
+        assert_eq!(columns, vec![SelectItem::Aggregate {
+            func: AggFunc::Count, arg: None, alias: Some("n".into()),
+        }]);
     }
 }

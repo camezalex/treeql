@@ -12,10 +12,12 @@ pub enum Token {
     Order, By, Asc, Desc, Delete, Drop, Null, Not,
     And, Or, Update, Set, Explain, Index, On, Unique, Analyze,
     Vacuum, Begin, Commit, Rollback,
+    As,
     // Типы колонок
     Integer, Text,
     // Знаки препинания / операторы
     LParen, RParen, Comma, Semicolon, Star,
+    Plus, Minus, Slash,
     Eq, Lt, Gt, LtEq, GtEq, NotEq,
     // Литералы
     Int(i64),
@@ -46,6 +48,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             b',' => { tokens.push(Token::Comma); i += 1; continue; }
             b';' => { tokens.push(Token::Semicolon); i += 1; continue; }
             b'*' => { tokens.push(Token::Star); i += 1; continue; }
+            b'+' => { tokens.push(Token::Plus); i += 1; continue; }
+            b'-' => { tokens.push(Token::Minus); i += 1; continue; }
+            b'/' => { tokens.push(Token::Slash); i += 1; continue; }
             b'=' => { tokens.push(Token::Eq); i += 1; continue; }
             b'<' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' { tokens.push(Token::LtEq); i += 2; }
@@ -64,18 +69,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 continue;
             }
             _ => {}
-        }
-
-        // Отрицательные числа: -42
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
-            let s = std::str::from_utf8(&bytes[start..j]).unwrap();
-            let n: i64 = s.parse().map_err(|_| SqlError::Lex(format!("invalid integer '{}'", s)))?;
-            tokens.push(Token::Int(-n));
-            i = j;
-            continue;
         }
 
         // Строки в одинарных кавычках: 'alice', 'it''s'
@@ -151,6 +144,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 "BEGIN"    => Token::Begin,
                 "COMMIT"   => Token::Commit,
                 "ROLLBACK" => Token::Rollback,
+                "AS"       => Token::As,
                 _ => Token::Ident(word.to_string()),
             };
             tokens.push(tok);
@@ -193,9 +187,20 @@ mod tests {
     }
 
     #[test]
-    fn integers_and_negatives() {
+    fn integers_and_minus_token() {
         assert_eq!(toks("0 42 -7"),
-            vec![Token::Int(0), Token::Int(42), Token::Int(-7), Token::Eof]);
+            vec![Token::Int(0), Token::Int(42), Token::Minus, Token::Int(7), Token::Eof]);
+    }
+
+    #[test]
+    fn arithmetic_operators() {
+        assert_eq!(toks("a + b - c * d / e"), vec![
+            Token::Ident("a".into()), Token::Plus,
+            Token::Ident("b".into()), Token::Minus,
+            Token::Ident("c".into()), Token::Star,
+            Token::Ident("d".into()), Token::Slash,
+            Token::Ident("e".into()), Token::Eof,
+        ]);
     }
 
     #[test]

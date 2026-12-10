@@ -220,16 +220,13 @@ fn execute_in_txn(
             )))
         }
 
-        Statement::Select { table, columns, where_clause, order_by } => {
+        Statement::Select { table, table_alias: _, columns, where_clause, order_by } => {
             let meta = db
                 .get_table(&table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
 
-            let has_aggregates = columns
-                .iter()
-                .any(|c| matches!(c, SelectItem::Aggregate(_, _)));
+            let has_aggregates = columns.iter().any(|c| matches!(c, SelectItem::Aggregate { .. }));
 
-            // Источник строк: индекс, если подходит; иначе SeqScan
             let raw: Vec<(u64, Vec<u8>)> =
                 match try_index_lookup(db, txn, &meta, &where_clause)? {
                     Some(rows) => rows,
@@ -253,7 +250,7 @@ fn execute_in_txn(
             // ---------- Ветка агрегатов ----------
             if has_aggregates {
                 for item in &columns {
-                    if !matches!(item, SelectItem::Aggregate(_, _)) {
+                    if !matches!(item, SelectItem::Aggregate { .. }) {
                         return Err(SqlError::Execution(
                             "cannot mix aggregate and non-aggregate columns \
                              (GROUP BY is not supported)".into(),
@@ -269,8 +266,10 @@ fn execute_in_txn(
                 let mut headers = Vec::with_capacity(columns.len());
                 let mut result_row = Vec::with_capacity(columns.len());
                 for item in &columns {
-                    if let SelectItem::Aggregate(func, arg) = item {
-                        let (h, v) = compute_aggregate(*func, arg.as_deref(), &rows, &meta.columns)?;
+                    if let SelectItem::Aggregate { func, arg, alias } = item {
+                        let (default_h, v) = compute_aggregate(
+                            *func, arg.as_deref(), &rows, &meta.columns)?;
+                        let h = alias.clone().unwrap_or(default_h);
                         headers.push(h);
                         result_row.push(v);
                     }
@@ -279,25 +278,65 @@ fn execute_in_txn(
             }
 
             // ---------- Ветка обычного SELECT ----------
-            let (headers, project_indices) = resolve_projection(&columns, &meta.columns)?;
+            let (headers, projection) = resolve_projection(&columns, &meta.columns)?;
 
+            // ORDER BY: сначала как колонку таблицы, потом как alias
             if let Some(OrderBy { column, ascending }) = &order_by {
-                let idx = meta
-                    .columns
-                    .iter()
-                    .position(|c| &c.name == column)
-                    .ok_or_else(|| SqlError::Execution(format!(
-                        "unknown ORDER BY column '{}'", column)))?;
-                rows.sort_by(|a, b| {
-                    let ord = compare_values(&a[idx], &b[idx]).unwrap_or(Ordering::Equal);
-                    if *ascending { ord } else { ord.reverse() }
-                });
+                let table_idx = meta.columns.iter().position(|c| &c.name == column);
+                let alias_target: Option<OrderTarget> = if table_idx.is_none() {
+                    resolve_order_by_target(column, &columns, &meta.columns)?
+                } else {
+                    None
+                };
+
+                match (table_idx, alias_target) {
+                    (Some(idx), _) => {
+                        rows.sort_by(|a, b| {
+                            let ord = compare_values(&a[idx], &b[idx]).unwrap_or(Ordering::Equal);
+                            if *ascending { ord } else { ord.reverse() }
+                        });
+                    }
+                    (None, Some(OrderTarget::Column(idx))) => {
+                        rows.sort_by(|a, b| {
+                            let ord = compare_values(&a[idx], &b[idx]).unwrap_or(Ordering::Equal);
+                            if *ascending { ord } else { ord.reverse() }
+                        });
+                    }
+                    (None, Some(OrderTarget::Expr(expr))) => {
+                        let mut keyed: Vec<(Value, Vec<Value>)> = rows
+                            .into_iter()
+                            .map(|row| {
+                                let key = eval_expr(&expr, &row, &meta.columns)
+                                    .unwrap_or(Value::Null);
+                                (key, row)
+                            })
+                            .collect();
+                        keyed.sort_by(|a, b| {
+                            let ord = compare_values(&a.0, &b.0).unwrap_or(Ordering::Equal);
+                            if *ascending { ord } else { ord.reverse() }
+                        });
+                        rows = keyed.into_iter().map(|(_, row)| row).collect();
+                    }
+                    (None, None) => {
+                        return Err(SqlError::Execution(format!(
+                            "unknown ORDER BY column '{}'", column)));
+                    }
+                }
             }
 
+            // Проекция: колонки клонируем, выражения вычисляем
             let projected: Vec<Vec<Value>> = rows
                 .into_iter()
-                .map(|row| project_indices.iter().map(|&i| row[i].clone()).collect())
-                .collect();
+                .map(|row| {
+                    projection
+                        .iter()
+                        .map(|item| match item {
+                            ProjectionItem::Column(i) => Ok(row[*i].clone()),
+                            ProjectionItem::Expr(e) => eval_expr(e, &row, &meta.columns),
+                        })
+                        .collect::<Result<Vec<_>, SqlError>>()
+                })
+                .collect::<Result<_, _>>()?;
 
             Ok(QueryResult::select(headers, projected))
         }
@@ -473,40 +512,79 @@ fn execute_in_txn(
 
 // ---------- Projection ----------
 
+enum ProjectionItem {
+    Column(usize),
+    Expr(Expr),
+}
+
 fn resolve_projection(
     items: &[SelectItem],
     columns: &[Column],
-) -> Result<(Vec<String>, Vec<usize>), SqlError> {
+) -> Result<(Vec<String>, Vec<ProjectionItem>), SqlError> {
     if items.len() == 1 && matches!(items[0], SelectItem::Star) {
         let headers = columns.iter().map(|c| c.name.clone()).collect();
-        let indices = (0..columns.len()).collect();
+        let indices = (0..columns.len()).map(ProjectionItem::Column).collect();
         return Ok((headers, indices));
     }
     let mut headers = Vec::with_capacity(items.len());
-    let mut indices = Vec::with_capacity(items.len());
+    let mut projection = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            SelectItem::Column(name) => {
+            SelectItem::Column { name, alias } => {
                 let i = columns
                     .iter()
                     .position(|c| &c.name == name)
                     .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?;
-                headers.push(name.clone());
-                indices.push(i);
+                headers.push(alias.clone().unwrap_or_else(|| name.clone()));
+                projection.push(ProjectionItem::Column(i));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let h = alias.clone().unwrap_or_else(|| format!("expr_{}", headers.len() + 1));
+                headers.push(h);
+                projection.push(ProjectionItem::Expr(expr.clone()));
             }
             SelectItem::Star => {
                 return Err(SqlError::Execution(
                     "'*' cannot be combined with other columns".into(),
                 ));
             }
-            SelectItem::Aggregate(_, _) => {
+            SelectItem::Aggregate { .. } => {
                 return Err(SqlError::Execution(
                     "internal: aggregate reached projection".into()
                 ));
             }
         }
     }
-    Ok((headers, indices))
+    Ok((headers, projection))
+}
+
+enum OrderTarget {
+    Column(usize),
+    Expr(Expr),
+}
+
+fn resolve_order_by_target(
+    order_by_name: &str,
+    items: &[SelectItem],
+    meta_columns: &[Column],
+) -> Result<Option<OrderTarget>, SqlError> {
+    for item in items {
+        match item {
+            SelectItem::Column { name, alias: Some(a) } if a == order_by_name => {
+                let idx = meta_columns
+                    .iter()
+                    .position(|c| &c.name == name)
+                    .ok_or_else(|| SqlError::Execution(format!(
+                        "unknown column '{}' (used as alias '{}')", name, a)))?;
+                return Ok(Some(OrderTarget::Column(idx)));
+            }
+            SelectItem::Expr { expr, alias: Some(a) } if a == order_by_name => {
+                return Ok(Some(OrderTarget::Expr(expr.clone())));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 // ---------- Eval ----------
@@ -525,6 +603,14 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
                 .ok_or_else(|| SqlError::Execution(format!("unknown column '{}'", name)))?;
             Ok(row[idx].clone())
         }
+        Expr::Neg(inner) => {
+            match eval_expr(inner, row, columns)? {
+                Value::U64(n) => Ok(Value::I64(-(n as i64))),
+                Value::I64(n) => Ok(Value::I64(-n)),
+                Value::F64(n) => Ok(Value::F64(-n)),
+                other => Err(SqlError::Execution(format!("cannot negate {:?}", other))),
+            }
+        }
         Expr::BinaryOp { left, op, right } => {
             let l = eval_expr(left, row, columns)?;
             let r = eval_expr(right, row, columns)?;
@@ -539,7 +625,11 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
                     let rv = value_truthy(&r)?;
                     Ok(Value::U64(if lv || rv { 1 } else { 0 }))
                 }
-                _ => {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    eval_arith(l, r, *op)
+                }
+                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq
+                | BinOp::Gt | BinOp::GtEq => {
                     let cmp = compare_values(&l, &r)?;
                     let ok = match op {
                         BinOp::Eq => cmp == Ordering::Equal,
@@ -554,6 +644,35 @@ fn eval_expr(expr: &Expr, row: &[Value], columns: &[Column]) -> Result<Value, Sq
                 }
             }
         }
+    }
+}
+
+fn eval_arith(l: Value, r: Value, op: BinOp) -> Result<Value, SqlError> {
+    let (a, b) = match (&l, &r) {
+        (Value::U64(a), Value::U64(b)) => (*a as i64, *b as i64),
+        (Value::I64(a), Value::I64(b)) => (*a, *b),
+        (Value::U64(a), Value::I64(b)) => (*a as i64, *b),
+        (Value::I64(a), Value::U64(b)) => (*a, *b as i64),
+        _ => return Err(SqlError::Execution(format!(
+            "cannot do arithmetic on {:?} and {:?}", l, r
+        ))),
+    };
+    let result = match op {
+        BinOp::Add => a.wrapping_add(b),
+        BinOp::Sub => a.wrapping_sub(b),
+        BinOp::Mul => a.wrapping_mul(b),
+        BinOp::Div => {
+            if b == 0 {
+                return Err(SqlError::Execution("division by zero".into()));
+            }
+            a / b
+        }
+        _ => unreachable!(),
+    };
+    if result >= 0 {
+        Ok(Value::U64(result as u64))
+    } else {
+        Ok(Value::I64(result))
     }
 }
 
@@ -899,7 +1018,10 @@ fn build_plan(
             return Err(SqlError::Execution("nested EXPLAIN is not allowed".into()));
         }
         Statement::CreateTable { name, columns } => {
-            out.push(format!("{}CreateTable(name=\"{}\", cols={})", indent, name, columns.len()));
+            out.push(format!(
+                "{}CreateTable(name=\"{}\", cols={})",
+                indent, name, columns.len()
+            ));
         }
         Statement::DropTable { name } => {
             out.push(format!("{}DropTable(name=\"{}\")", indent, name));
@@ -930,33 +1052,43 @@ fn build_plan(
             }
             out.push(format!("{}  SeqScan(table=\"{}\")", indent, table));
         }
-        Statement::Select { table, columns, where_clause, order_by } => {
+        Statement::Select { table, table_alias: _, columns, where_clause, order_by } => {
             require_table(db, table)?;
 
-            // Project — верхний уровень (что вернуть)
             let proj: Vec<String> = columns
                 .iter()
                 .map(|c| match c {
                     SelectItem::Star => "*".to_string(),
-                    SelectItem::Column(n) => n.clone(),
-                    SelectItem::Aggregate(f, arg) => {
-                        let name = match f {
+                    SelectItem::Column { name, alias } => match alias {
+                        Some(a) => format!("{} AS {}", name, a),
+                        None => name.clone(),
+                    },
+                    SelectItem::Aggregate { func, arg, alias } => {
+                        let name = match func {
                             AggFunc::Count => "COUNT",
                             AggFunc::Sum => "SUM",
                             AggFunc::Avg => "AVG",
                             AggFunc::Min => "MIN",
                             AggFunc::Max => "MAX",
                         };
-                        match arg {
+                        let base = match arg {
                             Some(c) => format!("{}({})", name, c),
                             None => format!("{}(*)", name),
+                        };
+                        match alias {
+                            Some(a) => format!("{} AS {}", base, a),
+                            None => base,
                         }
                     }
+                    SelectItem::Expr { expr, alias } => match alias {
+                        Some(a) => format!("{} AS {}", format_expr(expr), a),
+                        None => format_expr(expr),
+                    },
                 })
                 .collect();
             out.push(format!("{}Project([{}])", indent, proj.join(", ")));
 
-            if columns.iter().any(|c| matches!(c, SelectItem::Aggregate(_, _))) {
+            if columns.iter().any(|c| matches!(c, SelectItem::Aggregate { .. })) {
                 out.push(format!("{}  Aggregate(no GROUP BY)", indent));
             }
 
@@ -969,8 +1101,7 @@ fn build_plan(
                 ));
             }
 
-            // Выбор источника: IndexScan или SeqScan
-                        let meta_for_plan = db
+            let meta_for_plan = db
                 .get_table(table)?
                 .ok_or_else(|| SqlError::Execution(format!("table '{}' not found", table)))?;
             if let Some((idx, cond)) = find_usable_index(&meta_for_plan, where_clause) {
@@ -1023,16 +1154,15 @@ fn format_expr(e: &Expr) -> String {
         Expr::Literal(Literal::Str(s)) => format!("'{}'", s),
         Expr::Literal(Literal::Null) => "NULL".into(),
         Expr::Column(n) => n.clone(),
+        Expr::Neg(inner) => format!("-{}", format_expr(inner)),
         Expr::BinaryOp { left, op, right } => {
             let op_s = match op {
-                BinOp::Eq => "=",
-                BinOp::NotEq => "!=",
-                BinOp::Lt => "<",
-                BinOp::LtEq => "<=",
-                BinOp::Gt => ">",
-                BinOp::GtEq => ">=",
-                BinOp::And => "AND",
-                BinOp::Or => "OR",
+                BinOp::Eq => "=", BinOp::NotEq => "!=",
+                BinOp::Lt => "<", BinOp::LtEq => "<=",
+                BinOp::Gt => ">", BinOp::GtEq => ">=",
+                BinOp::And => "AND", BinOp::Or => "OR",
+                BinOp::Add => "+", BinOp::Sub => "-",
+                BinOp::Mul => "*", BinOp::Div => "/",
             };
             format!("{} {} {}", format_expr(left), op_s, format_expr(right))
         }
