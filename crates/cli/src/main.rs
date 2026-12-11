@@ -16,17 +16,21 @@ use treeql_storage::database::Database;
 use treeql_storage::sql::{execute, execute_parsed, parse, QueryResult, SqlError};
 use treeql_storage::TxnId;
 mod remote;
+mod dump;
 use remote::RemoteBackend;
+
 
 fn main() {
     let mut db_path = PathBuf::from("treeql.db");
     let mut execute_sql: Option<String> = None;
     let mut connect_addr: Option<String> = None;
+    let mut dump_flag = false;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--dump" => { dump_flag = true; }
             "--db" => {
                 i += 1;
                 if i >= args.len() {
@@ -95,6 +99,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if dump_flag {
+        match dump::dump_database(&mut db) {
+            Ok(s) => {
+                print!("{}", s);
+                return;
+            }
+            Err(e) => {
+                eprintln!("dump failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Some(sql) = execute_sql {
         let ok = run_one_shot(&mut db, &sql);
@@ -451,6 +468,7 @@ fn print_help() {
     println!("Usage: treeql [OPTIONS]");
     println!();
     println!("Options:");
+    println!("  --dump             Логический дамп в SQL (stdout)");
     println!("  --db <path>        Путь к файлу базы (default: treeql.db)");
     println!("  --connect <addr:port>  Подключиться к treeqld (удалённый режим)");
     println!("  -e, --execute <SQL> Выполнить SQL и выйти");

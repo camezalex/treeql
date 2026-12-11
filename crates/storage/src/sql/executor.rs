@@ -1324,7 +1324,7 @@ fn encode_row(values: &[Value], columns: &[Column]) -> Result<Vec<u8>, SqlError>
     Ok(buf)
 }
 
-fn decode_row(bytes: &[u8], columns: &[Column]) -> Result<Vec<Value>, SqlError> {
+pub fn decode_row(bytes: &[u8], columns: &[Column]) -> Result<Vec<Value>, SqlError> {
     let mut out = Vec::with_capacity(columns.len());
     let mut pos = 0;
     for col in columns {
