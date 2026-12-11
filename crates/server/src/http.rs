@@ -1,11 +1,17 @@
 //! HTTP-сервер поверх TreeQL — для FastAPI/браузера.
 //!
-//! E3a.1: только GET /health (скелет). POST /query — в E3a.2.
-//! Слушает 127.0.0.1:8080 по умолчанию (только localhost).
+//! E3a.2: GET /health + POST /query.
+//! Слушает 127.0.0.1:8080 (только localhost).
 
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use treeql_storage::Database;
+use treeql_storage::sql::executor::{execute, Value};
+
+#[derive(serde::Deserialize)]
+struct QueryRequest {
+    sql: String,
+}
 
 pub fn run_http(
     db: Arc<Mutex<Database>>,
@@ -30,22 +36,80 @@ fn handle_request(
     let method = request.method().clone();
     let url = request.url().to_string();
 
-    // GET /health
     if method == Method::Get && url == "/health" {
-        let body = r#"{"status":"ok"}"#;
-        return respond_json(request, 200, body);
+        return respond_json(request, 200, r#"{"status":"ok"}"#);
     }
 
-    // Всё остальное — 404 (пока)
+    if method == Method::Post && url == "/query" {
+        return handle_query(request, db);
+    }
+
     let body = format!(
         r#"{{"error":"not found","method":"{}","path":"{}"}}"#,
         method.as_str(), url
     );
-    let _ = db; // не используется в E3a.1
     respond_json(request, 404, &body)
 }
 
-fn respond_json(request: Request, status: u16, body: &str) -> anyhow::Result<()> {
+fn handle_query(
+    mut request: Request,
+    db: &Arc<Mutex<Database>>,
+) -> anyhow::Result<()> {
+    let mut body = String::new();
+    if let Err(e) = request.as_reader().read_to_string(&mut body) {
+        let resp = serde_json::json!({"error": format!("read body: {}", e)});
+        return respond_json(request, 400, &resp.to_string());
+    }
+
+    let req: QueryRequest = match serde_json::from_str(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = serde_json::json!({"error": format!("bad json: {}", e)});
+            return respond_json(request, 400, &resp.to_string());
+        }
+    };
+
+    let result = {
+        let mut guard = db.lock().unwrap();
+        execute(&mut guard, &req.sql)
+    };
+
+    match result {
+        Ok(qr) => {
+            let rows: Vec<Vec<serde_json::Value>> = qr
+                .rows
+                .iter()
+                .map(|row| row.iter().map(value_to_json).collect())
+                .collect();
+            let resp = serde_json::json!({
+                "columns": qr.columns,
+                "rows": rows,
+                "message": qr.message,
+            });
+            respond_json(request, 200, &resp.to_string())
+        }
+        Err(e) => {
+            let resp = serde_json::json!({"error": format!("{}", e)});
+            respond_json(request, 400, &resp.to_string())
+        }
+    }
+}
+
+fn value_to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::U64(n) => serde_json::json!({"U64": n}),
+        Value::I64(n) => serde_json::json!({"I64": n}),
+        Value::F64(n) => serde_json::json!({"F64": n}),
+        Value::Text(s) => serde_json::json!({"Text": s}),
+        Value::Null => serde_json::json!({"Null": null}),
+    }
+}
+
+fn respond_json(
+    request: Request,
+    status: u16,
+    body: &str,
+) -> anyhow::Result<()> {
     let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
         .map_err(|_| anyhow::anyhow!("bad header"))?;
     let response = Response::from_string(body.to_string())
