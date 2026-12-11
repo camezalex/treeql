@@ -8,12 +8,14 @@ use std::time::Duration;
 use treeql_storage::database::Database;
 use std::fs;
 use treeql_server::{handle_client, AuthStore};
+use treeql_server::http::run_http;
 
 fn main() -> anyhow::Result<()> {
     let mut db_path = PathBuf::from("treeql.db");
     let mut bind = "127.0.0.1:5433".to_string();
     let mut users_path: Option<PathBuf> = None;
     let mut hash_password: Option<String> = None;
+    let mut http_addr: Option<String> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -32,6 +34,13 @@ fn main() -> anyhow::Result<()> {
                     anyhow::bail!("--bind requires an address");
                 }
                 bind = args[i].clone();
+            }
+            "--http" => {
+                i += 1;
+                if i >= args.len() {
+                    anyhow::bail!("--http requires an address:port");
+                }
+                http_addr = Some(args[i].clone());
             }
             "--users" => {
                 i += 1;
@@ -55,6 +64,7 @@ fn main() -> anyhow::Result<()> {
                 println!("Options:");
                 println!("  --db <path>      Путь к файлу базы (default: treeql.db)");
                 println!("  --bind <addr>    Адрес и порт (default: 127.0.0.1:5433)");
+                println!("  --http <addr:port>  HTTP API для FastAPI/браузера (по умолчанию выкл.)");
                 println!("  -h, --help       Эта справка");
                 println!("  --users <path>   Файл пользователей (user:bcrypt_hash per line)");
                 println!("  --hash-password <pass>  Напечатать bcrypt-хеш и выйти");
@@ -106,6 +116,16 @@ fn main() -> anyhow::Result<()> {
     let wal_path = db_path.with_extension("wal");
     let db = Database::open(&db_path, &wal_path)?;
     let db = Arc::new(Mutex::new(db));
+
+
+    if let Some(addr) = http_addr {
+        let db_http = db.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run_http(db_http, &addr) {
+                eprintln!("[treeqld] http server died: {}", e);
+            }
+        });
+    }
 
     let listener = TcpListener::bind(&bind)?;
     listener.set_nonblocking(true)?;
