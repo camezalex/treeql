@@ -7,7 +7,38 @@
 
 ## [Unreleased]
 
-_Планируется в v0.9.0: HTTP/REST API (backend для сайта), JOIN (INNER/LEFT)._
+_Планируется: Python-обёртка `treeql-py`, JOIN (INNER/LEFT), деплой-гайд._
+
+## [0.9.0] — 2026-12-XX
+
+HTTP API: TreeQL теперь доступен из FastAPI/браузера через `POST /query`.
+
+### Added
+
+- **HTTP-сервер в `treeqld`** (`tiny_http`), опционально — флаг `--http <addr:port>`.
+  По умолчанию выключен, слушает `127.0.0.1:8080` (только localhost).
+- **`GET /health`** → `{"status":"ok"}` — для health-check в FastAPI/orchestrator.
+- **`POST /query`** — принимает `{"sql": "..."}`, вызывает тот же `execute()`, что и CLI.
+  - Успех → `{"columns": [...], "rows": [[...]], "message": null|"..."}`
+  - Ошибка SQL → HTTP 400, `{"error": "Execution: ..."}`
+  - Невалидный JSON → HTTP 400, `{"error": "bad json: ..."}`
+- **Формат `Value` в JSON** — как в TCP-протоколе: `{"U64": 42}`, `{"Text": "alice"}`,
+  `{"I64": -1}`, `{"F64": 3.14}`, `{"Null": null}`.
+- Зависимость `tiny_http = "0.12"` (синхронный, без tokio/hyper).
+
+### Changed
+
+- `treeqld` умеет работать в двух режимах одновременно: TCP (JSON-протокол, порт 5433)
+  и HTTP (порт 8080), если указан `--http`.
+
+### Known Issues
+
+- Нет TLS на HTTP-порту — только localhost. Для интернета — nginx/FastAPI сверху.
+- Нет auth на HTTP-порту (в отличие от TCP, где bcrypt). FastAPI сам решает, кому что можно.
+- Нет CORS-заголовков — браузер не сможет обращаться напрямую к treeqld
+  (и не должен: FastAPI на той же машине).
+- `Value` в JSON — «обёрнутый» (`{"U64": 1}`), не плоский. Распаковка — на стороне клиента.
+- JOIN (INNER/LEFT) не поддерживается.
 
 ## [0.8.0] — 2026-12-10
 
@@ -264,8 +295,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.8.0...HEAD
-[0.8.0]: https://github.com/camezalex/treeql/releases/tag/v0.8.0
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/camezalex/treeql/releases/tag/v0.9.0
 [0.6.0]: https://github.com/camezalex/treeql/releases/tag/v0.6.0
 [0.5.0]: https://github.com/camezalex/treeql/releases/tag/v0.5.0
 [0.4.0]: https://github.com/camezalex/treeql/releases/tag/v0.4.0

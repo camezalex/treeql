@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "treeql-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "treeql-protocol"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "treeql-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bcrypt",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "treeql-storage"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "crc32fast",
  "tempfile",
