@@ -25,6 +25,7 @@ fn main() {
     let mut execute_sql: Option<String> = None;
     let mut connect_addr: Option<String> = None;
     let mut dump_flag = false;
+    let mut restore_file: Option<std::path::PathBuf> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -54,6 +55,14 @@ fn main() {
                     std::process::exit(1);
                 }
                 connect_addr = Some(args[i].clone());
+            }
+            "-f" | "--from-file" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("-f requires a file path");
+                    std::process::exit(1);
+                }
+                restore_file = Some(std::path::PathBuf::from(&args[i]));
             }
             "-h" | "--help" => {
                 print_help();
@@ -89,6 +98,22 @@ fn main() {
         backend.quit();
         return;
     }
+    if restore_file.is_some() && dump_flag {
+        eprintln!("--from-file and --dump are mutually exclusive");
+        std::process::exit(1);
+    }
+    if restore_file.is_some() && connect_addr.is_some() {
+       eprintln!("--from-file not supported with --connect");
+       std::process::exit(1);
+    }
+    if restore_file.is_some() && execute_sql.is_some() {
+        eprintln!("--from-file and -e are mutually exclusive");
+        std::process::exit(1);
+    }
+    if dump_flag && connect_addr.is_some() {
+        eprintln!("--dump not supported with --connect (use local mode)");
+        std::process::exit(1);
+    }
 
     // --- Local mode (как было) ---
     let wal_path = db_path.with_extension("wal");
@@ -100,6 +125,8 @@ fn main() {
         }
     };
 
+
+
     if dump_flag {
         match dump::dump_database(&mut db) {
             Ok(s) => {
@@ -108,6 +135,19 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("dump failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(path) = restore_file {
+        match dump::restore_database_from_file(&mut db, &path) {
+            Ok(n) => {
+                println!("Restored {} statement(s) from {}", n, path.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("restore failed: {}", e);
                 std::process::exit(1);
             }
         }
@@ -471,6 +511,7 @@ fn print_help() {
     println!("  --dump             Логический дамп в SQL (stdout)");
     println!("  --db <path>        Путь к файлу базы (default: treeql.db)");
     println!("  --connect <addr:port>  Подключиться к treeqld (удалённый режим)");
+    println!("  -f, --from-file <path>  Восстановить БД из SQL-файла (атомарно)");
     println!("  -e, --execute <SQL> Выполнить SQL и выйти");
     println!("  -h, --help         Эта справка");
     println!();
