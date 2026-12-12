@@ -26,6 +26,7 @@ fn main() {
     let mut connect_addr: Option<String> = None;
     let mut dump_flag = false;
     let mut restore_file: Option<std::path::PathBuf> = None;
+    let mut output_file: Option<std::path::PathBuf> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -67,6 +68,14 @@ fn main() {
             "-h" | "--help" => {
                 print_help();
                 return;
+            }
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("-o requires a file path");
+                    std::process::exit(1);
+                }
+                output_file = Some(std::path::PathBuf::from(&args[i]));
             }
             other => {
                 eprintln!("unknown argument: {}", other);
@@ -114,6 +123,10 @@ fn main() {
         eprintln!("--dump not supported with --connect (use local mode)");
         std::process::exit(1);
     }
+    if output_file.is_some() && !dump_flag {
+        eprintln!("-o/--output requires --dump");
+        std::process::exit(1);
+    }
 
     // --- Local mode (как было) ---
     let wal_path = db_path.with_extension("wal");
@@ -130,7 +143,15 @@ fn main() {
     if dump_flag {
         match dump::dump_database(&mut db) {
             Ok(s) => {
-                print!("{}", s);
+                if let Some(path) = &output_file {
+                    if let Err(e) = std::fs::write(path, s.as_bytes()) {
+                        eprintln!("cannot write {}: {}", path.display(), e);
+                        std::process::exit(1);
+                    }
+                    eprintln!("Dumped to {}", path.display());
+                } else {
+                    print!("{}", s);
+                }
                 return;
             }
             Err(e) => {
@@ -139,7 +160,6 @@ fn main() {
             }
         }
     }
-
     if let Some(path) = restore_file {
         match dump::restore_database_from_file(&mut db, &path) {
             Ok(n) => {
@@ -514,6 +534,7 @@ fn print_help() {
     println!("  -f, --from-file <path>  Восстановить БД из SQL-файла (атомарно)");
     println!("  -e, --execute <SQL> Выполнить SQL и выйти");
     println!("  -h, --help         Эта справка");
+    println!("  -o, --output <path>  Записать вывод --dump в файл (UTF-8)");
     println!();
     println!("Interactive commands:");
     println!("  .help              Эта справка");
