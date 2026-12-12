@@ -25,3 +25,7 @@ Thumbs.db
 # Локальные секреты и артефакты
 users.txt
 *.exe
+
+# Distribution artifacts
+dist/
+*.deb
