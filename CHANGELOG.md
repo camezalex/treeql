@@ -7,7 +7,23 @@
 
 ## [Unreleased]
 
-_Планируется: Python-обёртка `treeql-py`, JOIN (INNER/LEFT), деплой-гайд._
+## [0.9.1] — 2026-12-12
+
+Бэкапы: логический SQL-дамп и атомарное восстановление.
+
+### Added
+
+- **`treeql --db <db> --dump`** — логический дамп в SQL (CREATE TABLE / INSERT / CREATE INDEX).
+  `AUTO_INCREMENT` пишется с явным `id` — при restore значения сохраняются.
+- **`treeql --db <db> -f <file.sql>`** — атомарное восстановление.
+  BEGIN → все стейтменты → COMMIT. При ошибке — откат, БД остаётся в исходном состоянии.
+- **`-o / --output <file>`** — запись дампа в файл напрямую (UTF-8, обходит PowerShell `>` = UTF-16).
+- **`docs/BACKUP.md`** — процедура бэкапов: offline copy, dump/restore, cron/Task Scheduler + off-site.
+
+### Known Issues
+
+- `--dump` / `-f` — только offline (локальный режим, не с `--connect`).
+- TEXT-значения с `\n` внутри не поддерживаются в дампе (не экранируются).
 
 ## [0.9.0] — 2026-12-XX
 
@@ -295,7 +311,8 @@ _Планируется в v0.3.0: диапазонный `IndexScan` (`>`, `<`,
 - Нет сетевого протокола (только локальный файл)
 - Нет репликации, backup/restore
 
-[Unreleased]: https://github.com/camezalex/treeql/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/camezalex/treeql/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/camezalex/treeql/releases/tag/v0.9.1
 [0.9.0]: https://github.com/camezalex/treeql/releases/tag/v0.9.0
 [0.6.0]: https://github.com/camezalex/treeql/releases/tag/v0.6.0
 [0.5.0]: https://github.com/camezalex/treeql/releases/tag/v0.5.0
