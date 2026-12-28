@@ -2,7 +2,7 @@
 
 [![Tests](https://img.shields.io/badge/tests-256-brightgreen)](#status)
 [![Version](https://img.shields.io/badge/version-0.9.1-blue)](https://github.com/camezalex/treeql/releases)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange)](https://www.rust-lang.org)
 
 **Реляционная СУБД на Rust — от страницы на диске до HTTP API для FastAPI.**
