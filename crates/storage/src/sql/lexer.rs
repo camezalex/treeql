@@ -73,7 +73,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             _ => {}
         }
 
-        // Строки в одинарных кавычках: 'alice', 'it''s'
+        // Строки в одинарных кавычках: 'alice', 'it''s', 'Алиса'
         if b == b'\'' {
             let mut s = String::new();
             i += 1;
@@ -89,8 +89,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                         break;
                     }
                 } else {
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    // Читаем ОДИН UTF-8 символ (1-4 байта), а не один байт.
+                    // Раньше было `bytes[i] as char` — это трактовало каждый байт
+                    // как Latin-1 и удваивало кодировку.
+                    let first = bytes[i];
+                    let char_len: usize = if first < 0x80 {
+                        1
+                    } else if first & 0xE0 == 0xC0 {
+                        2
+                    } else if first & 0xF0 == 0xE0 {
+                        3
+                    } else if first & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return Err(SqlError::Lex(format!(
+                            "invalid UTF-8 byte 0x{:02X} in string literal", first
+                        )));
+                    };
+                    if i + char_len > bytes.len() {
+                        return Err(SqlError::Lex(
+                            "truncated UTF-8 sequence in string literal".into()
+                        ));
+                    }
+                    let ch = std::str::from_utf8(&bytes[i..i + char_len])
+                        .map_err(|_| SqlError::Lex(
+                            "invalid UTF-8 sequence in string literal".into()
+                        ))?;
+                    s.push_str(ch);
+                    i += char_len;
                 }
             }
             tokens.push(Token::Str(s));
@@ -266,5 +292,26 @@ mod tests {
     fn autoincrement_token() {
         assert_eq!(toks("AUTOINCREMENT"), vec![Token::AutoIncrement, Token::Eof]);
         assert_eq!(toks("auto_increment"), vec![Token::AutoIncrement, Token::Eof]);
+    }
+
+    #[test]
+    fn cyrillic_string_literal() {
+        assert_eq!(toks("'Алиса'"), vec![
+            Token::Str("Алиса".into()), Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn cyrillic_with_escaped_quote() {
+        assert_eq!(toks("'О''Брайен'"), vec![
+            Token::Str("О'Брайен".into()), Token::Eof,
+        ]);
+    }
+
+    #[test]
+    fn emoji_string_literal() {
+        assert_eq!(toks("'привет 🌍'"), vec![
+            Token::Str("привет 🌍".into()), Token::Eof,
+        ]);
     }
 }

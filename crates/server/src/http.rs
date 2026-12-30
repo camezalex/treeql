@@ -110,8 +110,11 @@ fn respond_json(
     status: u16,
     body: &str,
 ) -> anyhow::Result<()> {
-    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-        .map_err(|_| anyhow::anyhow!("bad header"))?;
+    let header = Header::from_bytes(
+        &b"Content-Type"[..],
+        &b"application/json; charset=utf-8"[..],
+    )
+    .map_err(|_| anyhow::anyhow!("bad header"))?;
     let response = Response::from_string(body.to_string())
         .with_status_code(StatusCode(status))
         .with_header(header);

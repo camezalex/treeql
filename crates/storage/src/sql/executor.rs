@@ -2940,4 +2940,14 @@ mod tests {
             ]);
         }
     }
+
+    #[test]
+    fn insert_select_cyrillic() {
+        let (_dir, data, wal) = setup();
+        let mut db = Database::open(&data, &wal).unwrap();
+        execute(&mut db, "CREATE TABLE t (name TEXT)").unwrap();
+        execute(&mut db, "INSERT INTO t VALUES ('Алиса')").unwrap();
+        let r = execute(&mut db, "SELECT name FROM t").unwrap();
+        assert_eq!(r.rows, vec![vec![Value::Text("Алиса".into())]]);
+    }
 }   
